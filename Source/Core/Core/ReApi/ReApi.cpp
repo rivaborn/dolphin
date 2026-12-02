@@ -827,11 +827,55 @@ bool EnvOn(const char* name)
   const char* v = std::getenv(name);
   return v != nullptr && *v == '1';
 }
+
+// DOLPHIN_RE_BOOT_DUMP=<folder>: the state the game's first instruction sees (the boot, BS2 emulation and the
+// apploader, has run; pc is the game's entry): regs.txt (pc, MSR, GPRs, FPRs as bits, CR, XER, LR, CTR, FPSCR and every
+// SPR that is not zero) and mem1.bin / mem2.bin (the physical memories as they are). The recompiler's loader is checked
+// against it (wiirecomp KB wii 02). Game-derived: written only into the folder given, never anywhere else.
+void BootDump(Core::System& system, const std::string& folder)
+{
+  const auto& s = system.GetPPCState();
+  auto& memory = system.GetMemory();
+  if (FILE* f = std::fopen((folder + "/regs.txt").c_str(), "w"))
+  {
+    std::fprintf(f, "pc %08x\nmsr %08x\ncr %08x\nxer %08x\nlr %08x\nctr %08x\nfpscr %08x\n", s.pc, s.msr.Hex,
+                 s.cr.Get(), s.GetXER().Hex, LR(s), CTR(s), s.fpscr.Hex);
+    for (int i = 0; i < 32; i++)
+      std::fprintf(f, "r%d %08x\n", i, s.gpr[i]);
+    for (int i = 0; i < 32; i++)
+      std::fprintf(f, "f%d %016llx %016llx\n", i, static_cast<unsigned long long>(s.ps[i].PS0AsU64()),
+                   static_cast<unsigned long long>(s.ps[i].PS1AsU64()));
+    for (int i = 0; i < 1024; i++)
+    {
+      if (s.spr[i] != 0)
+        std::fprintf(f, "spr%d %08x\n", i, s.spr[i]);
+    }
+    std::fclose(f);
+  }
+  const auto dump = [&](const char* name, u32 phys, u32 size) {
+    std::vector<u8> buf(size);
+    memory.CopyFromEmu(buf.data(), phys, size);
+    if (FILE* f = std::fopen((folder + "/" + name).c_str(), "wb"))
+    {
+      std::fwrite(buf.data(), 1, buf.size(), f);
+      std::fclose(f);
+    }
+  };
+  dump("mem1.bin", 0, memory.GetRamSizeReal());
+  if (system.IsWii())
+    dump("mem2.bin", 0x10000000, memory.GetExRamSizeReal());
+  Note("RE API: boot state dumped into {} (pc {:08x})", folder, s.pc);
+}
 }  // namespace
 
 void StartIfRequested(Core::System& system)
 {
   g_system = &system;
+  if (const char* folder = std::getenv("DOLPHIN_RE_BOOT_DUMP"); folder != nullptr && *folder != '\0')
+  {
+    static std::once_flag dumped;
+    std::call_once(dumped, [&system, folder] { BootDump(system, folder); });
+  }
   static std::once_flag started;
   std::call_once(started, [] {
     if (const char* hb = std::getenv("DOLPHIN_HEARTBEAT"); hb != nullptr && *hb != '\0')
