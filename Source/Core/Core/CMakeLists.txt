@@ -522,6 +522,8 @@ add_library(core
   PowerPC/JitInterface.h
   PowerPC/GDBStub.cpp
   PowerPC/GDBStub.h
+  ReApi/ReApi.cpp
+  ReApi/ReApi.h
   PowerPC/MMU.cpp
   PowerPC/MMU.h
   PowerPC/PowerPC.cpp

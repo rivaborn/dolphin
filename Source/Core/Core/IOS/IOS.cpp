@@ -31,6 +31,7 @@
 #include "Core/IOS/Crypto/Sha.h"
 #include "Core/IOS/DI/DI.h"
 #include "Core/IOS/Device.h"
+#include "Core/ReApi/ReApi.h"
 #include "Core/IOS/DeviceStub.h"
 #include "Core/IOS/DolphinDevice.h"
 #include "Core/IOS/ES/ES.h"
@@ -785,6 +786,8 @@ void EmulationKernel::ExecuteIPCCommand(const u32 address)
 // Happens AS SOON AS IPC gets a new pointer!
 void EmulationKernel::EnqueueIPCRequest(u32 address)
 {
+  if (ReApi::ios_enabled.load(std::memory_order_relaxed))
+    ReApi::RecordIos(GetSystem(), address);
   // Based on hardware tests, IOS takes between 5µs and 10µs to acknowledge an IPC request.
   // Console 1: 456 TB ticks before ACK
   // Console 2: 658 TB ticks before ACK

@@ -69,6 +69,7 @@
 #include "Core/NetPlayProto.h"
 #include "Core/PatchEngine.h"
 #include "Core/PowerPC/GDBStub.h"
+#include "Core/ReApi/ReApi.h"
 #include "Core/PowerPC/JitInterface.h"
 #include "Core/PowerPC/PowerPC.h"
 #include "Core/State.h"
@@ -384,6 +385,8 @@ static void CpuThread(Core::System& system, const std::optional<std::string>& sa
       }
     }
   }
+
+  ReApi::StartIfRequested(system);  // DOLPHIN_RE_API_PORT (Core/ReApi/ReApi.h)
 
   // Enter CPU run loop. When we leave it - we are done.
   system.GetCPU().Run();

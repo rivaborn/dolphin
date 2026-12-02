@@ -19,6 +19,7 @@
 #include "Core/Core.h"
 #include "Core/Host.h"
 #include "Core/PowerPC/JitCommon/JitBase.h"
+#include "Core/ReApi/ReApi.h"
 #include "Core/PowerPC/MMU.h"
 #include "Core/PowerPC/PPCSymbolDB.h"
 #include "Core/PowerPC/PowerPC.h"
@@ -161,6 +162,11 @@ void JitBaseBlockCache::FinalizeBlock(JitBlock& block, bool block_link,
   block.physical_addresses = code_block.m_physical_addresses;
 
   block.originalSize = code_block.m_num_instructions;
+  if (ReApi::coverage_enabled.load(std::memory_order_relaxed))
+  {
+    for (u32 i = 0; i < block.originalSize; i++)
+      ReApi::RecordCode(code_buffer[i].address);
+  }
   if (m_jit.IsDebuggingEnabled())
   {
     // TODO C++23: Can do this all in one statement with `std::vector::assign_range`.

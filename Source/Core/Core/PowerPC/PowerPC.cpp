@@ -25,6 +25,7 @@
 #include "Core/Host.h"
 #include "Core/PowerPC/CPUCoreBase.h"
 #include "Core/PowerPC/GDBStub.h"
+#include "Core/ReApi/ReApi.h"
 #include "Core/PowerPC/Interpreter/Interpreter.h"
 #include "Core/PowerPC/JitInterface.h"
 #include "Core/PowerPC/MMU.h"
@@ -632,6 +633,8 @@ bool PowerPCManager::CheckBreakPoints()
   if (!bp || !bp->is_enabled || !EvaluateCondition(m_system, bp->condition))
     return false;
 
+  if (bp->log_on_hit && ReApi::probes_enabled.load(std::memory_order_relaxed))
+    ReApi::ProbeHit(m_ppc_state);
   if (bp->log_on_hit)
   {
     NOTICE_LOG_FMT(MEMMAP,
