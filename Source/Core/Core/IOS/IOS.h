@@ -5,6 +5,7 @@
 
 #include <array>
 #include <deque>
+#include <functional>
 #include <map>
 #include <memory>
 #include <optional>
@@ -153,6 +154,12 @@ class EmulationKernel final : public Kernel
 {
 public:
   EmulationKernel(Core::System& system, u64 ios_title_id);
+  // wiirecomp (WiiVideo.dll): a kernel serving only the emulated Bluetooth device
+  // (/dev/usb/oh1/57e/305) for a host that runs its own IOS. Nothing is written to guest memory at
+  // construction (no SetupMemory), no other device is added, and every reply goes to external_reply
+  // (request address, result) instead of Dolphin's IPC hardware.
+  using ExternalReplyFunction = std::function<void(u32 request_address, s32 return_value)>;
+  EmulationKernel(Core::System& system, u64 ios_title_id, ExternalReplyFunction external_reply);
   ~EmulationKernel() override;
 
   // Get a resource manager by name.
@@ -213,6 +220,7 @@ private:
   IPCMsgQueue m_reply_queue;    // arm -> ppc
   u64 m_last_reply_time = 0;
   bool m_ipc_paused = false;
+  ExternalReplyFunction m_external_reply;
 };
 
 // Used for controlling and accessing an IOS instance that is tied to emulation.

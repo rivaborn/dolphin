@@ -7,7 +7,11 @@
  * Dolphin's command processor consumed them: the FIFO drained, BP writes to the PE token registers
  * reached the pixel engine (token register, PE token and finish interrupts through the callback),
  * no alert. Last, an unknown opcode (0x18) must raise exactly one alert: the check above means
- * something.
+ * something. Then Bluetooth (wv_bt_*): Dolphin's emulated host controller writes its pairing
+ * records (BT.DINF), answers an HCI reset through the reply callback (the Command Complete event in
+ * the waiting event buffer, then the command itself), and once page scan is enabled the connected
+ * emulated Wii Remote pages the console (an HCI Connection Request, from the update run inside
+ * wv_advance).
  *
  * Build (MSVC):  cl /nologo /W3 wv_smoke.c /Fe:wv_smoke.exe
  * Build (clang): clang -O1 -o wv_smoke.exe wv_smoke.c
@@ -137,6 +141,43 @@ static void advance(uint64_t by)
   p_advance(s_ticks);
 }
 
+/* Bluetooth: the replies the device gives later (WvConfig.ios_reply) */
+static uint32_t s_reply_addr[16];
+static int32_t s_reply_result[16];
+static int s_replies;
+
+static void on_ios_reply(uint32_t request_address, int32_t result)
+{
+  if (s_replies < 16)
+  {
+    s_reply_addr[s_replies] = request_address;
+    s_reply_result[s_replies] = result;
+  }
+  s_replies++;
+}
+
+static uint8_t *s_mem1;
+static void be32(uint32_t a, uint32_t v)
+{
+  s_mem1[a] = (uint8_t)(v >> 24), s_mem1[a + 1] = (uint8_t)(v >> 16), s_mem1[a + 2] = (uint8_t)(v >> 8),
+  s_mem1[a + 3] = (uint8_t)v;
+}
+
+/* An IOS ioctlv request block at req (physical, MEM1): command 7, fd 0, the ioctlv number, the
+ * vectors {address, size} at vec */
+static void ioctlv_request(uint32_t req, uint32_t number, uint32_t in_count, uint32_t io_count, uint32_t vec,
+                           const uint32_t *vectors)
+{
+  memset(s_mem1 + req, 0, 0x40);
+  be32(req, 7);
+  be32(req + 0x0C, number);
+  be32(req + 0x10, in_count);
+  be32(req + 0x14, io_count);
+  be32(req + 0x18, vec);
+  for (uint32_t i = 0; i < 2 * (in_count + io_count); i++)
+    be32(vec + 4 * i, vectors[i]);
+}
+
 int main(int argc, char **argv)
 {
   const char *dll = argc > 1 ? argv[1] : "WiiVideo.dll";
@@ -197,6 +238,8 @@ int main(int argc, char **argv)
   cfg.set_interrupt = on_interrupt;
   cfg.log = on_log;
   cfg.fatal = on_fatal;
+  cfg.ios_reply = on_ios_reply;
+  s_mem1 = mem1;
 
   DWORD t0 = GetTickCount();
   int rc = p_init(&cfg);
@@ -285,6 +328,97 @@ int main(int argc, char **argv)
     advance(100000);
     check(s_fatal_count == 1, "no alert from wv_output_xfb", s_fatal_count, 1);
   }
+  /* 5. Bluetooth: the emulated host controller answers an HCI reset (the event through the interrupt
+   * endpoint, the command's own completion), both through the reply callback */
+  {
+    typedef int (*PFN_int)(void);
+    typedef int32_t (*PFN_ioctlv)(uint32_t);
+    typedef int (*PFN_dinf)(void *, uint32_t);
+    typedef int (*PFN_connect)(int, int);
+    typedef void (*PFN_input)(int, const WvWiimoteInput *);
+    LOAD(p_bt_init, PFN_int, "wv_bt_init")
+    LOAD(p_bt_dinf, PFN_dinf, "wv_bt_dinf")
+    LOAD(p_bt_open, PFN_int, "wv_bt_open")
+    LOAD(p_bt_ioctlv, PFN_ioctlv, "wv_bt_ioctlv")
+    LOAD(p_bt_update, PFN_void, "wv_bt_update")
+    LOAD(p_wm_connect, PFN_connect, "wv_wiimote_connect")
+    LOAD(p_wm_input, PFN_input, "wv_wiimote_input")
+    if (!GetProcAddress(h, "wv_bt_close") || !GetProcAddress(h, "wv_gpio_out"))
+    {
+      printf("FAIL a Bluetooth export is missing\n");
+      return 2;
+    }
+    const int fatal_before = s_fatal_count;
+    rc = p_bt_init();
+    check(rc == 0, "wv_bt_init", (unsigned)rc, 0);
+    static uint8_t dinf[0x1000];
+    const int dn = p_bt_dinf(dinf, sizeof dinf);
+    check(dn == 0x461, "BT.DINF size", (unsigned)dn, 0x461);
+    /* ConfPads: num_registered, then registered[10] {bdaddr[6], name[64]}: remote 1 is
+     * 00:00:79:19:02:11 (stored reversed), "Nintendo RVL-CNT-01" */
+    check(dn > 0x50 && dinf[1] == 0x00 && dinf[3] == 0x79 && dinf[6] == 0x11 &&
+              memcmp(dinf + 7, "Nintendo RVL-CNT-01", 19) == 0,
+          "BT.DINF: remote 1's address and name", dinf[6], 0x11);
+    check(dinf[0] >= 4, "BT.DINF: remotes registered", dinf[0], 5);
+    check(p_bt_open() == 0, "wv_bt_open", 0, 0);
+
+    /* the HCI event buffer: ioctlv 2 (interrupt), endpoint 0x81, length 0x40 */
+    const uint32_t intr = 0x00101000, ivec = 0x00101100, iep = 0x00101200, ilen = 0x00101204, ibuf = 0x00101300;
+    s_mem1[iep] = 0x81;
+    s_mem1[ilen] = 0x00, s_mem1[ilen + 1] = 0x40;
+    const uint32_t iv[] = {iep, 1, ilen, 2, ibuf, 0x40};
+    ioctlv_request(intr, 2, 2, 1, ivec, iv);
+    int32_t r = p_bt_ioctlv(intr);
+    check(r == WV_BT_PENDING && s_replies == 0, "HCI event buffer pending (no reply yet)", (uint32_t)r,
+          WV_BT_PENDING);
+
+    /* HCI_Reset: ioctlv 0 (control message), request type 0x20, length 3 (little-endian), data 03 0C 00 */
+    const uint32_t ctrl = 0x00102000, cvec = 0x00102100, cin = 0x00102200, cdata = 0x00102300;
+    memset(s_mem1 + cin, 0, 0x40);
+    s_mem1[cin] = 0x20;     /* request type */
+    s_mem1[cin + 0x10] = 3; /* length 3, little-endian */
+    s_mem1[cdata] = 0x03, s_mem1[cdata + 1] = 0x0C, s_mem1[cdata + 2] = 0x00;
+    uint32_t cv[] = {cin, 1, cin + 4, 1, cin + 8, 2, cin + 0x0C, 2, cin + 0x10, 2, cdata, 3};
+    ioctlv_request(ctrl, 0, 5, 1, cvec, cv);
+    r = p_bt_ioctlv(ctrl);
+    check(r == WV_BT_PENDING, "HCI reset: answered through the callback", (uint32_t)r, WV_BT_PENDING);
+    check(s_replies == 2, "two replies (the event, the command)", s_replies, 2);
+    check(s_reply_addr[0] == intr && s_reply_result[0] == 6, "reply 1: the event buffer, 6 bytes", s_reply_addr[0],
+          intr);
+    check(s_reply_addr[1] == ctrl && s_reply_result[1] == 3, "reply 2: the command, its length 3",
+          (uint32_t)s_reply_result[1], 3);
+    check(memcmp(s_mem1 + ibuf, "\x0e\x04\x01\x03\x0c\x00", 6) == 0, "event: Command Complete, HCI_Reset, status 0",
+          s_mem1[ibuf], 0x0e);
+
+    /* remote 1 connected with a Nunchuk, no buttons: it pages only once the stack enables page
+     * scan, so nothing is sent yet; the device's update runs in wv_advance */
+    check(p_wm_connect(0, 1) == 0, "wv_wiimote_connect(0, 1)", 0, 0);
+    p_wm_input(0, NULL);
+    advance(729000000 / 10); /* 0.1 s: 150 device updates, 20 input reports' worth */
+    p_bt_update();
+    check(s_replies == 2, "no further reply without an event buffer or page scan", s_replies, 2);
+    /* the stack enables page scan (HCI_Write_Scan_Enable 0x0C1A, 3): with an event buffer waiting,
+     * the remote pages: an HCI Connection Request (0x04) from 0n:00:79:19:02:11, class 00 04 48 */
+    ioctlv_request(intr, 2, 2, 1, ivec, iv);
+    p_bt_ioctlv(intr);
+    s_mem1[cdata] = 0x1A, s_mem1[cdata + 1] = 0x0C, s_mem1[cdata + 2] = 0x01, s_mem1[cdata + 3] = 0x03;
+    s_mem1[cin + 0x10] = 4;
+    cv[11] = 4;
+    ioctlv_request(ctrl, 0, 5, 1, cvec, cv);
+    p_bt_ioctlv(ctrl);
+    check(s_replies == 4 && s_mem1[ibuf] == 0x0e && s_mem1[ibuf + 3] == 0x1A,
+          "Write_Scan_Enable: Command Complete", s_replies, 4);
+    ioctlv_request(intr, 2, 2, 1, ivec, iv);
+    p_bt_ioctlv(intr);
+    advance(729000000 / 10);
+    check(s_replies == 5 && s_reply_addr[4] == intr, "the remote paged: an event delivered", s_replies, 5);
+    check(s_mem1[ibuf] == 0x04 && s_mem1[ibuf + 2] == 0x11 && s_mem1[ibuf + 7] == 0x00 && s_mem1[ibuf + 9] == 0x04 &&
+              s_mem1[ibuf + 10] == 0x48,
+          "event: Connection Request from remote 1", s_mem1[ibuf], 0x04);
+    check(p_wm_connect(4, 1) == -1, "wv_wiimote_connect(4): bad index (control)", (unsigned)-1, (unsigned)-1);
+    check(s_fatal_count == fatal_before, "no alert from Bluetooth", s_fatal_count, fatal_before);
+  }
+
   printf("presents: %llu, ticks: %llu\n", (unsigned long long)p_present(), (unsigned long long)s_ticks);
   t0 = GetTickCount();
   p_shutdown();

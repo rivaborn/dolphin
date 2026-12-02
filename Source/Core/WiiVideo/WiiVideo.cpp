@@ -13,11 +13,18 @@
 
 #include "WiiVideo/wiivideo_api.h"
 
+#include <algorithm>
 #include <atomic>
+#include <cmath>
+#include <cstddef>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
+#include <limits>
 #include <memory>
+#include <optional>
 #include <string>
+#include <string_view>
 
 #ifdef _WIN32
 #include <Windows.h>
@@ -48,7 +55,18 @@
 #include "Core/HW/ProcessorInterface.h"
 #include "Core/HW/SystemTimers.h"
 #include "Core/HW/VideoInterface.h"
+#include "Core/HW/WII_IPC.h"
+#include "Core/HW/Wiimote.h"
+#include "Core/HW/WiimoteEmu/Extension/Nunchuk.h"
+#include "Core/HW/WiimoteEmu/WiimoteEmu.h"
+#include "Core/IOS/IOS.h"
+#include "Core/IOS/USB/Bluetooth/BTEmu.h"
+#include "Core/IOS/USB/Bluetooth/WiimoteDevice.h"
+#include "Core/SysConf.h"
 #include "Core/System.h"
+#include "InputCommon/ControllerEmu/ControlGroup/Attachments.h"
+#include "InputCommon/ControllerEmu/StickGate.h"
+#include "InputCommon/InputConfig.h"
 #include "VideoCommon/AsyncRequests.h"
 #include "VideoCommon/Fifo.h"
 #include "VideoCommon/FrameDumper.h"
@@ -148,7 +166,8 @@ void SetUpLogging()
   for (LogType type : {LogType::VIDEO, LogType::COMMANDPROCESSOR, LogType::PIXELENGINE,
                        LogType::PROCESSORINTERFACE, LogType::GPFIFO, LogType::VIDEOINTERFACE,
                        LogType::MEMMAP, LogType::HOST_GPU, LogType::FRAMEDUMP, LogType::CORE,
-                       LogType::POWERPC, LogType::COMMON})
+                       LogType::POWERPC, LogType::COMMON, LogType::IOS, LogType::IOS_WIIMOTE,
+                       LogType::WIIMOTE, LogType::IOS_FS})
   {
     log->SetEnable(type, true);
   }
@@ -164,6 +183,156 @@ void CreateUserDirectories()
   }
 }
 
+// ---- Bluetooth (wv_bt_*): Dolphin's BTEmu in a kernel of its own (EmulationKernel's external
+// constructor: no other device, nothing written to guest memory, replies to the host)
+constexpr const char* BT_DEVICE = "/dev/usb/oh1/57e/305";
+constexpr u64 BT_IOS_TITLE = 0x0000000100000024;  // (IOS36; the device does not depend on it)
+bool s_bt_initialized = false;
+bool s_bt_open = false;
+CoreTiming::EventType* s_bt_update_event = nullptr;
+s64 s_bt_period = 0;
+
+struct WiimoteInputState
+{
+  WvWiimoteInput in{};
+  bool set = false;        // (wv_wiimote_input was called: its extension is the one plugged in)
+  bool overrides = false;  // (the override functions are installed)
+};
+WiimoteInputState s_wiimote_input[4];
+
+std::shared_ptr<IOS::HLE::BluetoothEmuDevice> BtDevice()
+{
+  auto* ios = Core::System::GetInstance().GetIOS();
+  if (!ios)
+    return nullptr;
+  return std::static_pointer_cast<IOS::HLE::BluetoothEmuDevice>(ios->GetDeviceByName(BT_DEVICE));
+}
+
+// Dolphin's input override functions for remote `index`: the values wv_wiimote_input set, per
+// (group, control) as Dolphin's mapping names them
+std::optional<ControlState> WiimoteOverride(int index, std::string_view group,
+                                            std::string_view control)
+{
+  using W = WiimoteEmu::Wiimote;
+  const WvWiimoteInput& in = s_wiimote_input[index].in;
+  const auto bit = [&](u32 mask) -> ControlState { return (in.buttons & mask) ? 1.0 : 0.0; };
+  if (group == W::BUTTONS_GROUP)
+  {
+    if (control == W::A_BUTTON)
+      return bit(WV_WM_A);
+    if (control == W::B_BUTTON)
+      return bit(WV_WM_B);
+    if (control == W::ONE_BUTTON)
+      return bit(WV_WM_ONE);
+    if (control == W::TWO_BUTTON)
+      return bit(WV_WM_TWO);
+    if (control == W::MINUS_BUTTON)
+      return bit(WV_WM_MINUS);
+    if (control == W::PLUS_BUTTON)
+      return bit(WV_WM_PLUS);
+    if (control == W::HOME_BUTTON)
+      return bit(WV_WM_HOME);
+    return std::nullopt;
+  }
+  if (group == W::DPAD_GROUP)
+  {
+    if (control == "Up")
+      return bit(WV_WM_UP);
+    if (control == "Down")
+      return bit(WV_WM_DOWN);
+    if (control == "Left")
+      return bit(WV_WM_LEFT);
+    if (control == "Right")
+      return bit(WV_WM_RIGHT);
+    return std::nullopt;
+  }
+  if (group == W::IR_GROUP)
+  {
+    // (off screen: Cursor's hidden state, x NaN)
+    if (control == ControllerEmu::ReshapableInput::X_INPUT_OVERRIDE)
+      return in.ir_visible ? ControlState(std::clamp(in.ir_x, -1.0f, 1.0f)) :
+                             std::numeric_limits<ControlState>::quiet_NaN();
+    if (control == ControllerEmu::ReshapableInput::Y_INPUT_OVERRIDE)
+      return in.ir_visible ? ControlState(std::clamp(in.ir_y, -1.0f, 1.0f)) : 0.0;
+    return std::nullopt;
+  }
+  return std::nullopt;
+}
+
+std::optional<ControlState> NunchukOverride(int index, std::string_view group,
+                                            std::string_view control)
+{
+  using N = WiimoteEmu::Nunchuk;
+  const WvWiimoteInput& in = s_wiimote_input[index].in;
+  if (group == N::BUTTONS_GROUP)
+  {
+    if (control == N::C_BUTTON)
+      return (in.nunchuk_buttons & WV_NC_C) ? 1.0 : 0.0;
+    if (control == N::Z_BUTTON)
+      return (in.nunchuk_buttons & WV_NC_Z) ? 1.0 : 0.0;
+    return std::nullopt;
+  }
+  if (group == N::STICK_GROUP)
+  {
+    if (control == ControllerEmu::ReshapableInput::X_INPUT_OVERRIDE)
+      return ControlState(std::clamp(in.stick_x, -1.0f, 1.0f));
+    if (control == ControllerEmu::ReshapableInput::Y_INPUT_OVERRIDE)
+      return ControlState(std::clamp(in.stick_y, -1.0f, 1.0f));
+    return std::nullopt;
+  }
+  return std::nullopt;
+}
+
+WiimoteEmu::Wiimote* EmulatedWiimote(int index)
+{
+  return static_cast<WiimoteEmu::Wiimote*>(Wiimote::GetConfig()->GetController(index));
+}
+
+void InstallOverrides(int index)
+{
+  if (s_wiimote_input[index].overrides)
+    return;
+  s_wiimote_input[index].overrides = true;
+  s_wiimote_input[index].in.ir_visible = 1;  // (no input yet: no buttons, the pointer centred)
+  auto* wiimote = EmulatedWiimote(index);
+  wiimote->SetInputOverrideFunction(
+      [index](std::string_view group, std::string_view control,
+              ControlState) { return WiimoteOverride(index, group, control); });
+  auto* attachments = static_cast<ControllerEmu::Attachments*>(
+      wiimote->GetWiimoteGroup(WiimoteEmu::WiimoteGroup::Attachments));
+  attachments->GetAttachmentList()[WiimoteEmu::ExtensionNumber::NUNCHUK]->SetInputOverrideFunction(
+      [index](std::string_view group, std::string_view control,
+              ControlState) { return NunchukOverride(index, group, control); });
+}
+
+void SelectExtension(int index, int extension)
+{
+  auto* attachments = static_cast<ControllerEmu::Attachments*>(
+      EmulatedWiimote(index)->GetWiimoteGroup(WiimoteEmu::WiimoteGroup::Attachments));
+  attachments->SetSelectedAttachment(extension == WV_EXT_NUNCHUK ?
+                                         WiimoteEmu::ExtensionNumber::NUNCHUK :
+                                         WiimoteEmu::ExtensionNumber::NONE);
+}
+
+void ScheduleBtUpdate(Core::System& system, s64 cycles_late)
+{
+  system.GetCoreTiming().ScheduleEvent(s_bt_period - cycles_late, s_bt_update_event);
+}
+
+void ShutdownBluetooth(Core::System& system)
+{
+  if (!s_bt_initialized)
+    return;
+  Trace("bluetooth shutdown");
+  system.GetCoreTiming().RemoveAllEvents(s_bt_update_event);
+  system.SetIOS(nullptr);
+  Wiimote::ShutdownEmulatedOnly();
+  for (auto& w : s_wiimote_input)
+    w = {};
+  s_bt_initialized = false;
+  s_bt_open = false;
+}
+
 void ShutdownAll(Core::System& system)
 {
   Trace("shutdown");
@@ -173,6 +342,7 @@ void ShutdownAll(Core::System& system)
     s_video_initialized = false;
   }
   s_present_hook.reset();
+  ShutdownBluetooth(system);
   system.GetProcessorInterface().SetExternalInterruptHook(nullptr);
   if (system.GetMemory().IsInitialized())
     system.GetMemory().Shutdown();
@@ -191,7 +361,8 @@ extern "C" {
 
 WV_API int wv_init(const WvConfig* cfg)
 {
-  if (cfg == nullptr || cfg->struct_size < sizeof(WvConfig) || cfg->mem1 == nullptr ||
+  // (a host built before ios_reply passes the shorter struct: accepted, without Bluetooth)
+  if (cfg == nullptr || cfg->struct_size < offsetof(WvConfig, ios_reply) || cfg->mem1 == nullptr ||
       cfg->mem2 == nullptr || cfg->user_dir == nullptr || cfg->user_dir[0] == '\0')
   {
     if (cfg != nullptr && cfg->fatal)
@@ -204,7 +375,9 @@ WV_API int wv_init(const WvConfig* cfg)
       cfg->fatal("wv_init: already initialised");
     return -2;
   }
-  s_cfg = *cfg;
+  s_cfg = {};
+  std::memcpy(&s_cfg, cfg, std::min<size_t>(cfg->struct_size, sizeof(WvConfig)));
+  s_cfg.struct_size = sizeof(WvConfig);
   s_present_count = 0;
   s_initialized = true;
 
@@ -427,6 +600,160 @@ WV_API int wv_fifo_record(const char* dff_path, int frames)
       INFO_LOG_FMT(VIDEO, "WiiVideo: FIFO log written to {}", path);
   });
   return 0;
+}
+
+WV_API int wv_bt_init(void)
+{
+  if (!s_initialized || s_cfg.ios_reply == nullptr)
+  {
+    Fatal("wv_bt_init: not initialised, or WvConfig.ios_reply missing");
+    return -1;
+  }
+  if (s_bt_initialized)
+    return 0;
+  auto& system = Core::System::GetInstance();
+  if (system.GetIOS() != nullptr)
+  {
+    Fatal("wv_bt_init: an IOS kernel already exists");
+    return -2;
+  }
+  // the emulated remotes first: the device's WiimoteDevices take their sources at construction
+  Wiimote::InitializeEmulatedOnly();
+  Trace("wiimotes");
+  system.SetIOS(std::make_unique<IOS::HLE::EmulationKernel>(
+      system, BT_IOS_TITLE, [](u32 address, s32 result) {
+        if (s_cfg.ios_reply)
+          s_cfg.ios_reply(address, result);
+      }));
+  if (!BtDevice())
+  {
+    Fatal("wv_bt_init: the Bluetooth device was not created");
+    system.SetIOS(nullptr);
+    Wiimote::ShutdownEmulatedOnly();
+    return -2;
+  }
+  Trace("bluetooth device");
+  // Dolphin's IPC_HLE period (SystemTimers: 1500 updates a second of emulated time)
+  s_bt_period = static_cast<s64>(system.GetSystemTimers().GetTicksPerSecond() / 1500);
+  s_bt_update_event = system.GetCoreTiming().RegisterEvent(
+      "WiiVideoBluetoothUpdate", [](Core::System& system_, u64, s64 cycles_late) {
+        if (s_bt_open)
+        {
+          if (auto bt = BtDevice())
+            bt->Update();
+        }
+        ScheduleBtUpdate(system_, cycles_late);
+      });
+  ScheduleBtUpdate(system, 0);
+  s_bt_initialized = true;
+  INFO_LOG_FMT(IOS_WIIMOTE, "WiiVideo: emulated Bluetooth ready ({})", BT_DEVICE);
+  return 0;
+}
+
+WV_API int wv_bt_dinf(void* out, uint32_t size)
+{
+  if (!s_bt_initialized || out == nullptr)
+    return -1;
+  SysConf sysconf{Core::System::GetInstance().GetIOS()->GetFS()};
+  const SysConf::Entry* entry = sysconf.GetEntry("BT.DINF");
+  if (entry == nullptr || entry->bytes.size() > size)
+    return -1;
+  std::memcpy(out, entry->bytes.data(), entry->bytes.size());
+  return static_cast<int>(entry->bytes.size());
+}
+
+WV_API int wv_bt_open(void)
+{
+  if (!s_bt_initialized && wv_bt_init() != 0)
+    return -1;
+  // (Device::Open only marks the device active: the update event runs it while open)
+  s_bt_open = true;
+  return 0;
+}
+
+WV_API int wv_bt_close(void)
+{
+  if (!s_bt_initialized)
+    return -1;
+  if (auto bt = BtDevice())
+    bt->Close(0);  // (BTEmu's Close: the endpoints and the scan state cleared)
+  s_bt_open = false;
+  return 0;
+}
+
+WV_API int32_t wv_bt_ioctlv(uint32_t request_address)
+{
+  if (!s_bt_initialized)
+    return -4;  // (IPC_EINVAL)
+  auto bt = BtDevice();
+  auto& system = Core::System::GetInstance();
+  const IOS::HLE::IOCtlVRequest request{system, request_address & 0x1FFFFFFF};
+  const std::optional<IOS::HLE::IPCReply> reply = bt->IOCtlV(request);
+  if (!reply)
+    return WV_BT_PENDING;
+  return reply->return_value;
+}
+
+WV_API void wv_bt_update(void)
+{
+  if (!s_bt_initialized || !s_bt_open)
+    return;
+  if (auto bt = BtDevice())
+    bt->Update();
+}
+
+WV_API void wv_gpio_out(uint32_t flags)
+{
+  if (!s_initialized)
+    return;
+  Core::System::GetInstance().GetWiiIPC().SetGPIOOutFlagsExternal(flags);
+}
+
+WV_API int wv_wiimote_connect(int index, int connected)
+{
+  if (!s_bt_initialized || index < 0 || index >= 4)
+    return -1;
+  auto bt = BtDevice();
+  if (!bt)
+    return -1;
+  InstallOverrides(index);
+  if (connected)
+  {
+    if (!s_wiimote_input[index].set)
+      SelectExtension(index, WV_EXT_NUNCHUK);
+    if (WiimoteCommon::GetHIDWiimoteSource(index) == nullptr)
+    {
+      // (as WiimoteDevice's constructor does for a source it is given)
+      EmulatedWiimote(index)->SetWiimoteDeviceIndex(static_cast<u8>(index));
+      Wiimote::SetSourceExternal(index, WiimoteSource::Emulated);  // (SetSource: Activate(true))
+    }
+    else
+    {
+      bt->AccessWiimoteByIndex(index)->Activate(true);
+    }
+  }
+  else
+  {
+    bt->AccessWiimoteByIndex(index)->Activate(false);
+  }
+  return 0;
+}
+
+WV_API void wv_wiimote_input(int index, const WvWiimoteInput* in)
+{
+  if (!s_bt_initialized || index < 0 || index >= 4)
+    return;
+  InstallOverrides(index);
+  WiimoteInputState& st = s_wiimote_input[index];
+  const int old_extension = st.set ? st.in.extension : -1;
+  st.in = {};
+  st.in.ir_visible = 1;
+  if (in != nullptr)
+    std::memcpy(&st.in, in, std::min<size_t>(in->struct_size, sizeof(WvWiimoteInput)));
+  st.in.struct_size = sizeof(WvWiimoteInput);
+  st.set = true;
+  if (st.in.extension != old_extension)
+    SelectExtension(index, st.in.extension);
 }
 
 WV_API const char* wv_version(void)

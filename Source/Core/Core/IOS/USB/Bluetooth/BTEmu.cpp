@@ -343,7 +343,10 @@ void BluetoothEmuDevice::Update()
     // Throttle before Wii Remote update so input is taken just before needed. (lower input latency)
     core_timing.Throttle(now);
     g_controller_interface.SetCurrentInputChannel(ciface::InputChannel::Bluetooth);
-    g_controller_interface.UpdateInput();
+    // (wiirecomp's WiiVideo.dll runs without a controller interface: its input is the emulated
+    // controllers' input overrides)
+    if (g_controller_interface.IsInit())
+      g_controller_interface.UpdateInput();
 
     std::array<WiimoteEmu::DesiredWiimoteState, MAX_BBMOTES> wiimote_states;
     std::array<WiimoteDevice::NextUpdateInputCall, MAX_BBMOTES> next_call;

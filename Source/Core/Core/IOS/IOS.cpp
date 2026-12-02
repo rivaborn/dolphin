@@ -332,6 +332,22 @@ EmulationKernel::EmulationKernel(Core::System& system, u64 title_id)
   AddStaticDevices();
 }
 
+EmulationKernel::EmulationKernel(Core::System& system, u64 title_id,
+                                 ExternalReplyFunction external_reply)
+    : Kernel(title_id), m_system(system), m_external_reply(std::move(external_reply))
+{
+  INFO_LOG_FMT(IOS, "Starting IOS {:016x} (external: Bluetooth only)", title_id);
+
+  // (as Kernel(console_type): the NAND root, here the DLL's own user folder's Wii root)
+  m_is_responsible_for_nand_root = !Core::WiiRootIsInitialized();
+  if (m_is_responsible_for_nand_root)
+    Core::InitializeWiiRoot(false);
+  m_fs = FS::MakeFileSystem(IOS::HLE::FS::Location::Session, Core::GetActiveNandRedirects());
+  ASSERT(m_fs);
+
+  AddDevice(std::make_unique<BluetoothEmuDevice>(*this, "/dev/usb/oh1/57e/305"));
+}
+
 EmulationKernel::~EmulationKernel()
 {
   m_system.GetCoreTiming().RemoveAllEvents(s_event_enqueue);
@@ -799,6 +815,12 @@ void EmulationKernel::EnqueueIPCRequest(u32 address)
 void EmulationKernel::EnqueueIPCReply(const Request& request, const s32 return_value,
                                       s64 cycles_in_future, CoreTiming::FromThread from)
 {
+  if (m_external_reply)
+  {
+    // (wiirecomp: the host's IOS writes the reply into the request and raises its interrupt)
+    m_external_reply(request.address, return_value);
+    return;
+  }
   auto& system = GetSystem();
   auto& memory = system.GetMemory();
   memory.Write_U32(static_cast<u32>(return_value), request.address + 4);

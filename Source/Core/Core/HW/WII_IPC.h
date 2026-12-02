@@ -134,6 +134,9 @@ public:
   bool IsReady() const;
 
   Common::Flags<GPIO> GetGPIOOutFlags() const { return m_gpio_out; }
+  // wiirecomp (WiiVideo.dll): the host models the Hollywood registers and passes its GPIO outputs
+  // (the sensor bar's power, which the emulated Wii Remote's camera reads)
+  void SetGPIOOutFlagsExternal(u32 flags) { m_gpio_out.m_hex = flags; }
 
 private:
   void InitState();

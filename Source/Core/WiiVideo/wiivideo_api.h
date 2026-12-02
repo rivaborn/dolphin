@@ -43,6 +43,11 @@ extern "C" {
 typedef void (*WvSetInterruptFn)(uint32_t cause, int set);
 typedef void (*WvLogFn)(int level, const char *text);
 typedef void (*WvFatalFn)(const char *text);
+/* An IOS request the emulated Bluetooth device answers later (wv_bt_*): the host writes the reply into
+ * the request (result at +4, the command at +8, IPC_REPLY at +0) and raises its IPC interrupt, as for
+ * one answered at once. Called on the caller's thread, inside a wv_* call (wv_bt_ioctlv, wv_advance,
+ * wv_bt_update): possibly for the request wv_bt_ioctlv is running (it then returns WV_BT_PENDING). */
+typedef void (*WvIosReplyFn)(uint32_t request_address, int32_t result);
 
 typedef struct WvConfig
 {
@@ -58,6 +63,9 @@ typedef struct WvConfig
   WvSetInterruptFn set_interrupt; /* a WV_INT_* cause raised (set=1) or cleared (set=0); may be NULL */
   WvLogFn log;                    /* Dolphin's log lines; may be NULL */
   WvFatalFn fatal;                /* Dolphin's alerts (panic, assertion; never a message box); may be NULL */
+  /* --- added with the Bluetooth device (a host built before it passes a smaller struct_size: no
+   * Bluetooth) --- */
+  WvIosReplyFn ios_reply; /* the emulated Bluetooth device's later replies; required for wv_bt_* */
 } WvConfig;
 
 /* Initialise. 0 on success; a negative code (and a message through cfg->fatal) on failure:
@@ -86,6 +94,75 @@ WV_API int wv_screenshot(const char *png_path);
 /* Record the next `frames` frames of GPU commands to a Dolphin FIFO log (.dff), written when the
  * recording ends. 0 if started; -1 if a recording is already running. */
 WV_API int wv_fifo_record(const char *dff_path, int frames);
+/* ---- Bluetooth: Dolphin's emulated Bluetooth host controller (IOS /dev/usb/oh1/57e/305, BTEmu)
+ * with its emulated Wii Remotes (WiimoteEmu), for a host that runs its own IOS. Requests are the
+ * guest's IOS request blocks (physical addresses, as the PPC passes them to IOS); the device's
+ * replies given later go to WvConfig.ios_reply. Dolphin updates the device 1500 times a second of
+ * emulated time inside wv_advance (an HCI event or ACL packet waiting for the game's buffer, the
+ * remotes' 200 Hz input reports). The remotes' input is what wv_wiimote_input sets (Dolphin's
+ * controller input overrides): no host keyboard or controller is read. */
+
+/* The result wv_bt_ioctlv returns when the device answers later (through ios_reply; the same value as
+ * wiirecomp's IOS_PENDING) */
+#define WV_BT_PENDING 0x7FFFFFFF
+
+/* Create the device and the four emulated remotes (none connected). Dolphin writes its pairing
+ * records (BT.DINF: four remotes, 0n:00:79:19:02:11, "Nintendo RVL-CNT-01") into the SYSCONF of
+ * its own NAND under user_dir; wv_bt_dinf gives them to the host for its SYSCONF. Idempotent.
+ * 0 on success; -1 not initialised or no ios_reply; -2 the device failed (a message through fatal). */
+WV_API int wv_bt_init(void);
+/* Copy the BT.DINF bytes (0x461) into out. Returns the size, or -1 (not initialised, or size too small). */
+WV_API int wv_bt_dinf(void *out, uint32_t size);
+/* The guest opened / closed the device (wv_bt_init first if needed). 0 on success. */
+WV_API int wv_bt_open(void);
+WV_API int wv_bt_close(void);
+/* Run an ioctlv (USBV0: 0 control message (HCI command), 1 bulk (ACL), 2 interrupt (HCI event)) on the
+ * guest's request block. Returns the IOS result, or WV_BT_PENDING: the reply comes through ios_reply
+ * (possibly already, during this call). The device has no ioctl. */
+WV_API int32_t wv_bt_ioctlv(uint32_t request_address);
+/* Run the device's update now (it also runs inside wv_advance) */
+WV_API void wv_bt_update(void);
+/* The Hollywood GPIO outputs (GPIO_OUT, 0x0D8000E0) as the guest last wrote them: the sensor bar's
+ * power is bit 0x100. The emulated camera sees the sensor bar only while it is on. */
+WV_API void wv_gpio_out(uint32_t flags);
+
+/* Core buttons, as the Wii Remote reports them */
+#define WV_WM_LEFT 0x0001u
+#define WV_WM_RIGHT 0x0002u
+#define WV_WM_DOWN 0x0004u
+#define WV_WM_UP 0x0008u
+#define WV_WM_PLUS 0x0010u
+#define WV_WM_TWO 0x0100u
+#define WV_WM_ONE 0x0200u
+#define WV_WM_B 0x0400u
+#define WV_WM_A 0x0800u
+#define WV_WM_MINUS 0x1000u
+#define WV_WM_HOME 0x8000u
+/* Nunchuk buttons (WvWiimoteInput.nunchuk_buttons) */
+#define WV_NC_C 0x1u
+#define WV_NC_Z 0x2u
+/* Extensions */
+#define WV_EXT_NONE 0
+#define WV_EXT_NUNCHUK 1
+
+typedef struct WvWiimoteInput
+{
+  uint32_t struct_size;     /* sizeof(WvWiimoteInput) */
+  uint32_t buttons;         /* WV_WM_* */
+  int ir_visible;           /* 0: the pointer is off screen */
+  float ir_x, ir_y;         /* the pointer: -1 (left, bottom) .. 1 (right, top), 0 0 the centre */
+  int extension;            /* WV_EXT_*: the attachment plugged in */
+  float stick_x, stick_y;   /* the Nunchuk's stick, -1 .. 1 */
+  uint32_t nunchuk_buttons; /* WV_NC_* */
+} WvWiimoteInput;
+
+/* Connect (1) or disconnect (0) remote `index` (0..3), as pressing a button on a real one; it pages
+ * the console once the guest's stack enables page scan. Connecting selects the Nunchuk attachment
+ * unless wv_wiimote_input said otherwise. 0 on success, -1 bad index or Bluetooth not initialised. */
+WV_API int wv_wiimote_connect(int index, int connected);
+/* The remote's input from now on (until the next call). NULL: no buttons, pointer centred. */
+WV_API void wv_wiimote_input(int index, const WvWiimoteInput *in);
+
 /* The fork's revision ("<git describe> (<commit>)") */
 WV_API const char *wv_version(void);
 

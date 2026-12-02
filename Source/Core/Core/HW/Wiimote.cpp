@@ -199,6 +199,33 @@ void Initialize(InitializeMode init_mode)
     movie.ChangeWiiPads();
 }
 
+void InitializeEmulatedOnly()
+{
+  if (s_config.ControllersNeedToBeCreated())
+  {
+    for (unsigned int i = WIIMOTE_CHAN_0; i < MAX_BBMOTES; ++i)
+      s_config.CreateController<WiimoteEmu::Wiimote>(i);
+  }
+  LoadConfig();
+  for (auto& source : s_wiimote_sources)
+    source = WiimoteSource::None;
+}
+
+void ShutdownEmulatedOnly()
+{
+  for (auto& source : s_wiimote_sources)
+    source = WiimoteSource::None;
+  s_config.ClearControllers();
+}
+
+void SetSourceExternal(unsigned int index, WiimoteSource source)
+{
+  if (index >= MAX_BBMOTES)
+    return;
+  s_wiimote_sources[index] = source;
+  WiimoteCommon::UpdateSource(index);
+}
+
 void ResetAllWiimotes()
 {
   for (int i = WIIMOTE_CHAN_0; i < MAX_BBMOTES; ++i)

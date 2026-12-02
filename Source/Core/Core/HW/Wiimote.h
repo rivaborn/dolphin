@@ -76,6 +76,13 @@ constexpr int UPDATE_FREQ = 200;
 
 void Shutdown();
 void Initialize(InitializeMode init_mode);
+// wiirecomp (WiiVideo.dll): the emulated Wii Remotes only (no real-remote scanner thread, no
+// hotplug or config callbacks), every source None; ShutdownEmulatedOnly undoes it.
+void InitializeEmulatedOnly();
+void ShutdownEmulatedOnly();
+// Set a remote's source directly (WiiVideo.dll; no config change), then hand it to the emulated
+// Bluetooth device as a config change would.
+void SetSourceExternal(unsigned int index, WiimoteSource source);
 void ResetAllWiimotes();
 void LoadConfig();
 void GenerateDynamicInputTextures();
