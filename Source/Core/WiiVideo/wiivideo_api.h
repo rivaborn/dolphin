@@ -75,6 +75,11 @@ typedef struct WvConfig
   const char *adapter_name; /* NULL or "": `adapter` by index. Otherwise the first adapter of the back
                              * end's list (wv_adapters) whose name contains this text (case ignored)
                              * is used and `adapter` is ignored; none matching: wv_init fails (-4) */
+  /* --- added with the audio dump (a host built before it passes a smaller struct_size: no dump) --- */
+  int dump_audio; /* 1: wv_audio_init starts Dolphin's audio dump (its [DSP] DumpAudio): the DSP's and the
+                   * disc stream's samples as WAV files in <user_dir>/Dump/Audio/ (<game id>_<date>_dspdump.wav,
+                   * _dtkdump.wav), written whatever the sound back end (also Null); the files are completed
+                   * (their headers) by wv_shutdown. 0: none */
 } WvConfig;
 
 /* Initialise. 0 on success; a negative code (and a message through cfg->fatal) on failure:

@@ -969,7 +969,9 @@ WV_API int wv_audio_init(void)
   }
   Config::SetCurrent(Config::MAIN_AUDIO_BACKEND, backend);
   Config::SetCurrent(Config::MAIN_DSP_HLE, true);
-  Config::SetCurrent(Config::MAIN_DUMP_AUDIO, false);
+  // (WvConfig.dump_audio: Dolphin's own dump, started by PostInitSoundStream and completed by
+  // ShutdownSoundStream; a shorter host struct leaves it 0)
+  Config::SetCurrent(Config::MAIN_DUMP_AUDIO, s_cfg.dump_audio != 0);
 
   // Core::EmuThread's order: the sound stream, then (HW::Init) the AI and the DSP, then the DSP
   // emulator's Initialize, then PostInitSoundStream (after the AI set the mixer's input rates)
