@@ -84,6 +84,14 @@ void MemoryManager::InitMMIOVideoOnly()
 }
 
 // wiirecomp: see Memmap.h
+void MemoryManager::RegisterMMIOAudio()
+{
+  m_system.GetDSP().RegisterMMIO(m_mmio_mapping.get(), 0x0C005000);
+  m_system.GetAudioInterface().RegisterMMIO(m_mmio_mapping.get(), 0x0C006C00);
+  m_system.GetAudioInterface().RegisterMMIO(m_mmio_mapping.get(), 0x0D006C00);
+}
+
+// wiirecomp: see Memmap.h
 void MemoryManager::InitExternal(u8* mem1, u8* mem2)
 {
   m_ram_size_real = Memory::MEM1_SIZE_RETAIL;

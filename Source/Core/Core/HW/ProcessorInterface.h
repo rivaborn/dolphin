@@ -80,7 +80,8 @@ public:
 
   void SetInterrupt(u32 cause_mask, bool set = true);
 
-  // wiirecomp: when set, SetInterrupt also reports the video causes (CP, PE token, PE finish) to an
+  // wiirecomp: when set, SetInterrupt also reports the video causes (CP, PE token, PE finish) and the
+  // audio ones (DSP, AI) to an
   // embedding host (WiiVideo.dll), whose own interrupt controller raises them; the internal state
   // still updates as before.
   using ExternalInterruptHook = void (*)(u32 cause, bool set);

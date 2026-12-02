@@ -11,7 +11,8 @@
  * records (BT.DINF), answers an HCI reset through the reply callback (the Command Complete event in
  * the waiting event buffer, then the command itself), and once page scan is enabled the connected
  * emulated Wii Remote pages the console (an HCI Connection Request, from the update run inside
- * wv_advance).
+ * wv_advance). Then audio (wv_audio_*): the DSP ROM's boot mail 0x8071FEED after a reset through
+ * the DSP registers, its answer to a mail, an ARAM DMA into MEM2, the audio DMA and AI interrupts.
  *
  * Build (MSVC):  cl /nologo /W3 wv_smoke.c /Fe:wv_smoke.exe
  * Build (clang): clang -O1 -o wv_smoke.exe wv_smoke.c
@@ -239,6 +240,7 @@ int main(int argc, char **argv)
   cfg.log = on_log;
   cfg.fatal = on_fatal;
   cfg.ios_reply = on_ios_reply;
+  cfg.audio_backend = "Null"; /* (no sound device needed) */
   s_mem1 = mem1;
 
   DWORD t0 = GetTickCount();
@@ -417,6 +419,118 @@ int main(int argc, char **argv)
           "event: Connection Request from remote 1", s_mem1[ibuf], 0x04);
     check(p_wm_connect(4, 1) == -1, "wv_wiimote_connect(4): bad index (control)", (unsigned)-1, (unsigned)-1);
     check(s_fatal_count == fatal_before, "no alert from Bluetooth", s_fatal_count, fatal_before);
+  }
+
+  /* 6. Audio (wv_audio_*): the DSP interface with DSPHLE, the audio interface, the Null sound
+   * stream. The ROM's boot mail after a reset, the ROM's answer to a mail, an ARAM DMA (ARAM is MEM2)
+   * with its interrupt, the audio DMA's AID interrupt and blocks, the AI's sample counter and
+   * interrupt; all through the registers, the interrupts through the callback. */
+  {
+    typedef int (*PFN_int)(void);
+    typedef int (*PFN_stats)(WvAudioStats *);
+    LOAD(p_audio_init, PFN_int, "wv_audio_init")
+    LOAD(p_audio_stats, PFN_stats, "wv_audio_stats")
+    const int fatal_before = s_fatal_count;
+    WvAudioStats st;
+    memset(&st, 0, sizeof st);
+    st.struct_size = sizeof st;
+    check(p_audio_stats(&st) == -1, "wv_audio_stats before wv_audio_init: -1 (control)", 0, 0);
+    rc = p_audio_init();
+    check(rc == 0, "wv_audio_init (Null sound back end)", (unsigned)rc, 0);
+    check(p_audio_init() == 0, "wv_audio_init again: idempotent", 0, 0);
+#define DSP_MBOX_TO_HI 0x0C005000u
+#define DSP_MBOX_TO_LO 0x0C005002u
+#define DSP_MBOX_FROM_HI 0x0C005004u
+#define DSP_MBOX_FROM_LO 0x0C005006u
+#define DSP_CONTROL 0x0C00500Au
+#define AR_MMADDR 0x0C005020u
+#define AR_ARADDR 0x0C005024u
+#define AR_CNT 0x0C005028u
+#define AUDIO_DMA_START 0x0C005030u
+#define AUDIO_DMA_CONTROL_LEN 0x0C005036u
+#define AI_CONTROL 0x0D006C00u
+#define AI_SAMPLE_COUNTER 0x0D006C08u
+#define AI_INTERRUPT_TIMING 0x0D006C0Cu
+    /* the DSP halted after init: no mail visible */
+    check((r16(DSP_CONTROL) & 0x0004) != 0, "DSP_CONTROL: halted after init", r16(DSP_CONTROL), 0x0804);
+    check(r16(DSP_MBOX_FROM_HI) == 0, "no mail from the halted DSP", r16(DSP_MBOX_FROM_HI), 0);
+    /* reset with DSPInit kept, halt cleared (the SDK's DSPInit/__DSP_boot_task): the ROM's 0x8071FEED */
+    w16(DSP_CONTROL, 0x0801);
+    advance(1000);
+    const uint32_t hi = r16(DSP_MBOX_FROM_HI), lo = r16(DSP_MBOX_FROM_LO);
+    check(hi == 0x8071 && lo == 0xFEED, "the DSP ROM's boot mail 0x8071FEED after reset", (hi << 16) | lo,
+          0x8071FEEDu);
+    check((r16(DSP_MBOX_FROM_HI) & 0x8000) == 0, "the mail taken: bit 31 cleared", r16(DSP_MBOX_FROM_HI), 0x0071);
+    /* a mail the ROM does not expect (not 0x80F3xxxx): it answers 0xFEEExxxx */
+    w16(DSP_MBOX_TO_HI, 0x9234);
+    w16(DSP_MBOX_TO_LO, 0x5678);
+    check(r16(DSP_MBOX_TO_HI) == 0x1234, "CPU->DSP mailbox: bit 31 cleared once the DSP took the mail",
+          r16(DSP_MBOX_TO_HI), 0x1234);
+    advance(1000);
+    const uint32_t hi2 = r16(DSP_MBOX_FROM_HI), lo2 = r16(DSP_MBOX_FROM_LO);
+    check(((hi2 << 16) | lo2) == 0xFEEE5678u, "the ROM's answer 0xFEEE5678", (hi2 << 16) | lo2, 0xFEEE5678u);
+    p_audio_stats(&st);
+    check(st.ucode_crc == 0 && st.mails_from_dsp == 2 && st.mails_to_dsp == 1,
+          "stats: the ROM uCode, 2 mails read, 1 sent", st.mails_from_dsp, 2);
+    /* an ARAM DMA, MEM1 -> ARAM (MEM2 on the Wii), 64 bytes, with the ARAM interrupt enabled */
+    for (int i = 0; i < 64; i++)
+      mem1[0x00400000 + i] = (uint8_t)(0xA0 + i);
+    w16(DSP_CONTROL, 0x0800 | 0x0040); /* ARAM_mask */
+    p_write(AR_MMADDR, 0x00400000, 4);
+    p_write(AR_ARADDR, 0x00001000, 4);
+    p_write(AR_CNT, 64, 4); /* dir 0: MRAM -> ARAM; the low half starts it */
+    check(memcmp(mem2 + 0x1000, mem1 + 0x00400000, 64) == 0, "ARAM DMA: 64 bytes copied into MEM2", mem2[0x1000],
+          0xA0);
+    const int dsp_irq_before = s_irq_set[WV_INT_DSP];
+    advance(10000); /* (Dolphin completes it (64 / 32) * 246 ticks later) */
+    check(s_irq_set[WV_INT_DSP] == dsp_irq_before + 1, "ARAM DMA done: the DSP interrupt raised",
+          s_irq_set[WV_INT_DSP], dsp_irq_before + 1);
+    check((r16(DSP_CONTROL) & 0x0220) == 0x0020, "DSP_CONTROL: ARAM set, DMA state clear", r16(DSP_CONTROL), 0x0860);
+    const int dsp_clr_before = s_irq_clear[WV_INT_DSP];
+    w16(DSP_CONTROL, 0x0800 | 0x0040 | 0x0020); /* acknowledge */
+    check(s_irq_clear[WV_INT_DSP] == dsp_clr_before + 1, "DSP interrupt cleared on acknowledge",
+          s_irq_clear[WV_INT_DSP], dsp_clr_before + 1);
+    /* the audio DMA: 4 blocks of 32 bytes from 0x00500000, AID enabled: the AID interrupt 200 ticks
+     * after the start, then the blocks go out at the DMA rate (32 kHz: 4000 blocks a second) */
+    w16(DSP_CONTROL, 0x0800 | 0x0010); /* AID_mask */
+    p_write(AUDIO_DMA_START, 0x00500000, 4);
+    w16(AUDIO_DMA_CONTROL_LEN, 0x8000 | 4);
+    advance(729000000 / 100); /* 10 ms: 40 blocks */
+    p_audio_stats(&st);
+    /* (the callback gives levels: each relatch of the 4-block buffer sets the raised cause again) */
+    check(s_irq_set[WV_INT_DSP] >= dsp_irq_before + 2 && st.dsp_interrupts == 2, "audio DMA: the AID interrupt raised",
+          st.dsp_interrupts, 2);
+    check(st.audio_dma_blocks >= 38 && st.audio_dma_blocks <= 42, "audio DMA: ~40 blocks in 10 ms",
+          st.audio_dma_blocks, 40);
+    w16(AUDIO_DMA_CONTROL_LEN, 0); /* stop */
+    w16(DSP_CONTROL, 0x0800 | 0x0008); /* acknowledge AID, all masks off */
+    /* the AI: 48 kHz stream clock, playing, interrupt at sample 240 (5 ms) */
+    p_write(AI_INTERRUPT_TIMING, 240, 4);
+    p_write(AI_CONTROL, 0x01 | 0x02 | 0x04 | 0x20, 4); /* PSTAT, AISFR 48 kHz, AIINTMSK, SCRESET */
+    const int ai_before = s_irq_set[WV_INT_AI];
+    advance(729000000 / 1000); /* 1 ms: 48 samples */
+    check(s_irq_set[WV_INT_AI] == ai_before, "AI: no interrupt before sample 240", s_irq_set[WV_INT_AI], ai_before);
+    const uint32_t count1 = p_read(AI_SAMPLE_COUNTER, 4);
+    check(count1 >= 46 && count1 <= 50, "AI sample counter ~48 after 1 ms", count1, 48);
+    advance(729000000 / 100); /* 10 ms more */
+    check(s_irq_set[WV_INT_AI] == ai_before + 1, "AI interrupt raised at sample 240", s_irq_set[WV_INT_AI],
+          ai_before + 1);
+    check((p_read(AI_CONTROL, 4) & 0x08) != 0, "AICR: AIINT set", p_read(AI_CONTROL, 4), 0x0F);
+    const int ai_clr = s_irq_clear[WV_INT_AI];
+    p_write(AI_CONTROL, 0x01 | 0x02 | 0x04 | 0x08, 4); /* acknowledge */
+    check(s_irq_clear[WV_INT_AI] == ai_clr + 1, "AI interrupt cleared on acknowledge", s_irq_clear[WV_INT_AI],
+          ai_clr + 1);
+    check(p_read(0x0C006C08, 4) >= 500, "the AI's GameCube mirror 0x0C006C00 reads the same counter",
+          p_read(0x0C006C08, 4), 528);
+    p_audio_stats(&st);
+    printf("audio: back end '%s', uCode %08x, mails %llu to / %llu from the DSP, %llu DSP and %llu AI interrupts, "
+           "%llu DMA blocks\n",
+           st.sound_backend ? st.sound_backend : "?", st.ucode_crc, (unsigned long long)st.mails_to_dsp,
+           (unsigned long long)st.mails_from_dsp, (unsigned long long)st.dsp_interrupts,
+           (unsigned long long)st.ai_interrupts, (unsigned long long)st.audio_dma_blocks);
+    check(st.dsp_interrupts == 2 && st.ai_interrupts == 1, "stats: 2 DSP and 1 AI interrupt rises",
+          st.dsp_interrupts * 16 + st.ai_interrupts, 0x21);
+    check(s_fatal_count == fatal_before, "no alert from the audio side", s_fatal_count, fatal_before);
   }
 
   printf("presents: %llu, ticks: %llu\n", (unsigned long long)p_present(), (unsigned long long)s_ticks);

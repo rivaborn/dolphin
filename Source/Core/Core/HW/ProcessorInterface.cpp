@@ -221,10 +221,12 @@ void ProcessorInterfaceManager::SetInterrupt(u32 cause_mask, bool set)
   // if the interrupt cause is eliminated. that isn't done by software (afaik)
   UpdateException();
 
-  // wiirecomp: the video causes go to the embedding host too
-  constexpr u32 video_causes = INT_CAUSE_CP | INT_CAUSE_PE_TOKEN | INT_CAUSE_PE_FINISH;
-  if (m_external_interrupt_hook && (cause_mask & video_causes))
-    m_external_interrupt_hook(cause_mask & video_causes, set);
+  // wiirecomp: the causes of the devices WiiVideo.dll runs go to the embedding host too (video: CP,
+  // PE token, PE finish; audio: the DSP interface, the audio interface)
+  constexpr u32 host_causes = INT_CAUSE_CP | INT_CAUSE_PE_TOKEN | INT_CAUSE_PE_FINISH |
+                              INT_CAUSE_DSP | INT_CAUSE_AI;
+  if (m_external_interrupt_hook && (cause_mask & host_causes))
+    m_external_interrupt_hook(cause_mask & host_causes, set);
 }
 
 void ProcessorInterfaceManager::SetResetButton(bool set)

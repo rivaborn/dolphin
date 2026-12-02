@@ -8,6 +8,10 @@
 // runtime forwards its CP/PE/PI/VI MMIO accesses and write-gather pipe writes, advances the clock
 // (the GPU runs inside CoreTiming events, single core, on the caller's thread), and receives the CP
 // and PE interrupts through a callback (the wiirecomp hook in ProcessorInterfaceManager::SetInterrupt).
+// Later parts in the same library: Dolphin's emulated Bluetooth (wv_bt_*) and the audio side
+// (wv_audio_*: the DSP interface with DSPHLE, the audio interface, the mixer and a sound stream; the
+// DSP and audio DMA events SystemTimers would schedule run here; the DSP and AI interrupts go
+// through the same hook).
 // The interface is plain C: wiivideo_api.h. Made like PpcRef (DolphinLib + the unit tests' host
 // stubs, Config/SConfig, an alert handler that never shows a box, DeclareAsCPUThread).
 
@@ -25,13 +29,17 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <vector>
 
 #ifdef _WIN32
 #include <Windows.h>
 #endif
 
 #include <fmt/format.h>
+#include <fmt/ranges.h>
 
+#include "AudioCommon/AudioCommon.h"
+#include "AudioCommon/Mixer.h"
 #include "Common/CommonPaths.h"
 #include "Common/CommonTypes.h"
 #include "Common/Config/Config.h"
@@ -47,8 +55,12 @@
 #include "Core/ConfigManager.h"
 #include "Core/Core.h"
 #include "Core/CoreTiming.h"
+#include "Core/DSPEmulator.h"
 #include "Core/FifoPlayer/FifoDataFile.h"
 #include "Core/FifoPlayer/FifoRecorder.h"
+#include "Core/HW/AudioInterface.h"
+#include "Core/HW/DSP.h"
+#include "Core/HW/DSPHLE/DSPHLE.h"
 #include "Core/HW/GPFifo.h"
 #include "Core/HW/MMIO.h"
 #include "Core/HW/Memmap.h"
@@ -82,6 +94,17 @@ bool s_video_initialized = false;
 std::atomic<u64> s_present_count{0};
 Common::EventHook s_present_hook;
 std::string s_version;
+std::string s_audio_backend;  // (WvConfig.audio_backend, copied: the host's string may not outlive wv_init)
+
+// ---- audio (wv_audio_*): Dolphin's DSP interface with DSPHLE, its audio interface, its sound stream
+bool s_audio_initialized = false;
+CoreTiming::EventType* s_dsp_event = nullptr;
+CoreTiming::EventType* s_audio_dma_event = nullptr;
+WvAudioStats s_audio_stats{};
+std::string s_sound_backend;  // (the back end in use)
+u32 s_host_causes = 0;        // (the causes raised to the host, for the rise counts)
+u16 s_mail_to_dsp_high = 0;
+bool s_mail_from_dsp_new = false;  // (a high half read with bit 15 set: the low half's read takes it)
 
 // WV_TRACE=1: each start-up and shutdown step on stderr (as PPCREF_TRACE in PpcRef)
 void Trace(const char* what)
@@ -110,6 +133,12 @@ bool AlertToHost(const char* caption, const char* text, bool yes_no, Common::Msg
 
 void InterruptToHost(u32 cause, bool set)
 {
+  const u32 rising = set ? (cause & ~s_host_causes) : 0;
+  if (rising & WV_INT_DSP)
+    s_audio_stats.dsp_interrupts++;
+  if (rising & WV_INT_AI)
+    s_audio_stats.ai_interrupts++;
+  s_host_causes = set ? (s_host_causes | cause) : (s_host_causes & ~cause);
   if (s_cfg.set_interrupt)
     s_cfg.set_interrupt(cause, set ? 1 : 0);
 }
@@ -167,7 +196,8 @@ void SetUpLogging()
                        LogType::PROCESSORINTERFACE, LogType::GPFIFO, LogType::VIDEOINTERFACE,
                        LogType::MEMMAP, LogType::HOST_GPU, LogType::FRAMEDUMP, LogType::CORE,
                        LogType::POWERPC, LogType::COMMON, LogType::IOS, LogType::IOS_WIIMOTE,
-                       LogType::WIIMOTE, LogType::IOS_FS})
+                       LogType::WIIMOTE, LogType::IOS_FS, LogType::AUDIO, LogType::AUDIO_INTERFACE,
+                       LogType::DSPHLE, LogType::DSP_MAIL, LogType::DSPINTERFACE})
   {
     log->SetEnable(type, true);
   }
@@ -333,6 +363,106 @@ void ShutdownBluetooth(Core::System& system)
   s_bt_open = false;
 }
 
+// ---- audio
+// Dolphin's names for the sound back ends ("Null" is ours for its "No Audio Output")
+std::string SoundBackendName(const std::string& name)
+{
+  if (name.empty())
+    return AudioCommon::GetDefaultSoundBackend();
+  if (name == "Null" || name == "null" || name == "None" || name == "none")
+    return BACKEND_NULLSOUND;
+  if (name == "WASAPI" || name == "wasapi")
+    return BACKEND_WASAPI;
+  return name;
+}
+
+// SystemTimers' AudioDMACallback period: 32 bytes of 16-bit stereo at the DMA rate (AIDFR)
+s64 AudioDMAPeriod(Core::System& system)
+{
+  return static_cast<s64>(static_cast<u64>(system.GetSystemTimers().GetTicksPerSecond()) *
+                          system.GetAudioInterface().GetAIDSampleRateDivisor() /
+                          (Mixer::FIXED_SAMPLE_RATE_DIVIDEND * 4 / 32));
+}
+
+// SystemTimers' DSPCallback: the DSP's slice (HLE: its uCode's Update), every DSP_UpdateRate ticks
+void DSPEvent(Core::System& system, u64, s64 cycles_late)
+{
+  auto& dsp = system.GetDSP();
+  const s64 rate = dsp.GetDSPEmulator()->DSP_UpdateRate();
+  dsp.UpdateDSPSlice(static_cast<int>(rate - cycles_late));
+  system.GetCoreTiming().ScheduleEvent(rate - cycles_late, s_dsp_event);
+}
+
+// SystemTimers' AudioDMACallback: 32 bytes from the audio DMA to the mixer (silence when disabled)
+void AudioDMAEvent(Core::System& system, u64, s64 cycles_late)
+{
+  constexpr u32 AUDIO_DMA_CONTROL_LEN = 0x0C005036;
+  if (system.GetMemory().GetMMIOMapping()->Read<u16>(system, AUDIO_DMA_CONTROL_LEN) & 0x8000)
+    s_audio_stats.audio_dma_blocks++;
+  system.GetDSP().UpdateAudioDMA();
+  system.GetCoreTiming().ScheduleEvent(AudioDMAPeriod(system) - cycles_late, s_audio_dma_event);
+}
+
+// The mail counts, from the register accesses (32-bit accesses are the two halves, high first)
+void CountDSPWrite(u32 phys, u32 v, int size)
+{
+  if (phys == 0x0C005000 && size == 2)
+  {
+    s_mail_to_dsp_high = static_cast<u16>(v);
+    return;
+  }
+  u32 mail;
+  if (phys == 0x0C005002 && size == 2)
+    mail = (static_cast<u32>(s_mail_to_dsp_high) << 16) | (v & 0xFFFF);
+  else if (phys == 0x0C005000 && size == 4)
+    mail = v;
+  else
+    return;
+  s_audio_stats.mails_to_dsp++;
+  s_audio_stats.last_mail_to_dsp = mail;
+  if ((mail >> 16) == 0xBABE)
+    s_audio_stats.ax_command_lists++;
+}
+
+void CountDSPRead(u32 phys, u32 v, int size)
+{
+  if (phys == 0x0C005004 && size == 2)
+  {
+    s_mail_from_dsp_new = (v & 0x8000) != 0;
+    if (s_mail_from_dsp_new)
+      s_audio_stats.last_mail_from_dsp = (v & 0xFFFF) << 16;
+    return;
+  }
+  if (phys == 0x0C005006 && size == 2 && s_mail_from_dsp_new)
+  {
+    s_mail_from_dsp_new = false;
+    s_audio_stats.mails_from_dsp++;
+    s_audio_stats.last_mail_from_dsp |= v & 0xFFFF;
+    return;
+  }
+  if (phys == 0x0C005004 && size == 4 && (v & 0x80000000))
+  {
+    s_mail_from_dsp_new = false;
+    s_audio_stats.mails_from_dsp++;
+    s_audio_stats.last_mail_from_dsp = v;
+  }
+}
+
+void ShutdownAudio(Core::System& system)
+{
+  if (!s_audio_initialized)
+    return;
+  Trace("audio shutdown");
+  system.GetCoreTiming().RemoveAllEvents(s_dsp_event);
+  system.GetCoreTiming().RemoveAllEvents(s_audio_dma_event);
+  system.GetDSP().Shutdown();
+  system.GetAudioInterface().Shutdown();
+  AudioCommon::ShutdownSoundStream(system);
+  s_audio_initialized = false;
+  s_audio_stats = {};
+  s_host_causes = 0;
+}
+
 void ShutdownAll(Core::System& system)
 {
   Trace("shutdown");
@@ -343,6 +473,7 @@ void ShutdownAll(Core::System& system)
   }
   s_present_hook.reset();
   ShutdownBluetooth(system);
+  ShutdownAudio(system);
   system.GetProcessorInterface().SetExternalInterruptHook(nullptr);
   if (system.GetMemory().IsInitialized())
     system.GetMemory().Shutdown();
@@ -378,6 +509,8 @@ WV_API int wv_init(const WvConfig* cfg)
   s_cfg = {};
   std::memcpy(&s_cfg, cfg, std::min<size_t>(cfg->struct_size, sizeof(WvConfig)));
   s_cfg.struct_size = sizeof(WvConfig);
+  s_audio_backend = s_cfg.audio_backend ? s_cfg.audio_backend : "";
+  s_cfg.audio_backend = nullptr;
   s_present_count = 0;
   s_initialized = true;
 
@@ -492,17 +625,24 @@ WV_API uint32_t wv_mmio_read(uint32_t phys, int size)
   if (!MMIO::IsMMIOAddress(phys, true))
     return 0;
   MMIO::Mapping* mmio = system.GetMemory().GetMMIOMapping();
+  u32 v;
   switch (size)
   {
   case 1:
-    return mmio->Read<u8>(system, phys);
+    v = mmio->Read<u8>(system, phys);
+    break;
   case 2:
-    return mmio->Read<u16>(system, phys);
+    v = mmio->Read<u16>(system, phys);
+    break;
   case 4:
-    return mmio->Read<u32>(system, phys);
+    v = mmio->Read<u32>(system, phys);
+    break;
   default:
     return 0;
   }
+  if (s_audio_initialized && (phys & 0xFFFFF000) == 0x0C005000)
+    CountDSPRead(phys, v, size);
+  return v;
 }
 
 WV_API void wv_mmio_write(uint32_t phys, uint32_t v, int size)
@@ -518,6 +658,8 @@ WV_API void wv_mmio_write(uint32_t phys, uint32_t v, int size)
   auto& system = Core::System::GetInstance();
   if (!MMIO::IsMMIOAddress(phys, true))
     return;
+  if (s_audio_initialized && (phys & 0xFFFFF000) == 0x0C005000)
+    CountDSPWrite(phys, v, size);
   MMIO::Mapping* mmio = system.GetMemory().GetMMIOMapping();
   switch (size)
   {
@@ -754,6 +896,78 @@ WV_API void wv_wiimote_input(int index, const WvWiimoteInput* in)
   st.set = true;
   if (st.in.extension != old_extension)
     SelectExtension(index, st.in.extension);
+}
+
+WV_API int wv_audio_init(void)
+{
+  if (!s_initialized)
+  {
+    Fatal("wv_audio_init: not initialised");
+    return -1;
+  }
+  if (s_audio_initialized)
+    return 0;
+  auto& system = Core::System::GetInstance();
+  const std::string backend = SoundBackendName(s_audio_backend);
+  const std::vector<std::string> available = AudioCommon::GetSoundBackends();
+  if (std::find(available.begin(), available.end(), backend) == available.end())
+  {
+    Fatal(fmt::format("wv_audio_init: the sound back end '{}' is not available in this build ({})",
+                      backend, fmt::join(available, ", ")));
+    return -2;
+  }
+  Config::SetCurrent(Config::MAIN_AUDIO_BACKEND, backend);
+  Config::SetCurrent(Config::MAIN_DSP_HLE, true);
+  Config::SetCurrent(Config::MAIN_DUMP_AUDIO, false);
+
+  // Core::EmuThread's order: the sound stream, then (HW::Init) the AI and the DSP, then the DSP
+  // emulator's Initialize, then PostInitSoundStream (after the AI set the mixer's input rates)
+  AudioCommon::InitSoundStream(system);
+  Trace("sound stream");
+  system.GetAudioInterface().Init();
+  Trace("audio interface");
+  system.GetDSP().Init(true);
+  if (!system.GetDSP().GetDSPEmulator()->Initialize(true, false))
+  {
+    Fatal("wv_audio_init: the DSP (HLE) failed to initialise");
+    system.GetDSP().Shutdown();
+    AudioCommon::ShutdownSoundStream(system);
+    return -3;
+  }
+  Trace("dsp");
+  AudioCommon::PostInitSoundStream(system);
+  system.GetMemory().RegisterMMIOAudio();
+
+  // The two SystemTimers events the DSP and the audio need (SystemTimers::Init is not run here)
+  auto& core_timing = system.GetCoreTiming();
+  if (s_dsp_event == nullptr)
+  {
+    s_dsp_event = core_timing.RegisterEvent("WiiVideoDSP", DSPEvent);
+    s_audio_dma_event = core_timing.RegisterEvent("WiiVideoAudioDMA", AudioDMAEvent);
+  }
+  core_timing.ScheduleEvent(0, s_dsp_event);
+  core_timing.ScheduleEvent(AudioDMAPeriod(system), s_audio_dma_event);
+
+  s_audio_stats = {};
+  s_sound_backend = backend;
+  s_audio_initialized = true;
+  INFO_LOG_FMT(AUDIO, "WiiVideo: DSP (HLE) and audio interface ready, sound back end {}", backend);
+  return 0;
+}
+
+WV_API int wv_audio_stats(WvAudioStats* out)
+{
+  if (out == nullptr || !s_audio_initialized)
+    return -1;
+  WvAudioStats st = s_audio_stats;
+  st.struct_size = sizeof(WvAudioStats);
+  auto* dsp = Core::System::GetInstance().GetDSP().GetDSPEmulator();
+  st.ucode_crc = dsp ? static_cast<DSP::HLE::DSPHLE*>(dsp)->GetUCodeCRC() : 0;
+  st.sound_backend = s_sound_backend.c_str();
+  const u32 n = std::min<u32>(out->struct_size, sizeof(WvAudioStats));
+  std::memcpy(out, &st, n);
+  out->struct_size = n;
+  return 0;
 }
 
 WV_API const char* wv_version(void)

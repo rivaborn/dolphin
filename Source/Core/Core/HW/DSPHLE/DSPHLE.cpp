@@ -242,6 +242,11 @@ u16 DSPHLE::DSP_ReadControlRegister()
   return m_dsp_control.Hex;
 }
 
+u32 DSPHLE::GetUCodeCRC() const
+{
+  return UCodeInterface::GetCRC(m_ucode.get());
+}
+
 void DSPHLE::PauseAndLock()
 {
 }

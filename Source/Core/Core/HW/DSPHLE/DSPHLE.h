@@ -53,6 +53,9 @@ public:
 
   Core::System& GetSystem() const { return m_system; }
 
+  // wiirecomp: the running uCode's hash (UCODE_NULL when none), for WiiVideo.dll's statistics
+  u32 GetUCodeCRC() const;
+
 private:
   void SendMailToDSP(u32 mail);
 

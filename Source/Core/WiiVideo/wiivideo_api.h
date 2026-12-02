@@ -66,6 +66,11 @@ typedef struct WvConfig
   /* --- added with the Bluetooth device (a host built before it passes a smaller struct_size: no
    * Bluetooth) --- */
   WvIosReplyFn ios_reply; /* the emulated Bluetooth device's later replies; required for wv_bt_* */
+  /* --- added with the audio devices (a host built before them passes a smaller struct_size: Dolphin's
+   * default sound back end if it calls wv_audio_init) --- */
+  const char *audio_backend; /* Dolphin's sound back end for wv_audio_init: NULL or "": Dolphin's default
+                              * (Cubeb on Windows); "Null": no sound (Dolphin's "No Audio Output"); "Cubeb",
+                              * "WASAPI", "OpenAL" */
 } WvConfig;
 
 /* Initialise. 0 on success; a negative code (and a message through cfg->fatal) on failure:
@@ -77,7 +82,8 @@ WV_API void wv_shutdown(void);
 
 /* MMIO through Dolphin's mapping: CP 0x0C000000, PE 0x0C001000, VI 0x0C002000, PI 0x0C003000, MI
  * 0x0C004000 (physical; the 0xCC.. effective form is accepted). size is 1, 2 or 4. A write to the
- * write-gather pipe (0x0C008000) goes to wv_wgp_write. Other blocks are not mapped (read 0). */
+ * write-gather pipe (0x0C008000) goes to wv_wgp_write. After wv_audio_init also the DSP interface
+ * 0x0C005000 and the AI 0x0D006C00 / 0x0C006C00. Other blocks are not mapped (read 0). */
 WV_API uint32_t wv_mmio_read(uint32_t phys, int size);
 WV_API void wv_mmio_write(uint32_t phys, uint32_t v, int size);
 /* A write to the write-gather pipe (size 1, 2 or 4; v in the low bits, written big-endian) */
@@ -162,6 +168,40 @@ typedef struct WvWiimoteInput
 WV_API int wv_wiimote_connect(int index, int connected);
 /* The remote's input from now on (until the next call). NULL: no buttons, pointer centred. */
 WV_API void wv_wiimote_input(int index, const WvWiimoteInput *in);
+
+/* ---- Audio: Dolphin's DSP interface (0x0C005000: the mailboxes, DSP_CONTROL, the ARAM DMA (ARAM is
+ * MEM2 on the Wii), the audio DMA) with its high-level DSP (DSPHLE and its uCodes: ROM, INIT, AX,
+ * AXWii, ...), and its audio interface (0x0D006C00 and the 0x0C006C00 mirror: AICR, volume, the sample
+ * counter, the interrupt timing), with sound out through Dolphin's mixer and sound stream (the back end
+ * WvConfig.audio_backend names). The DSP and AI interrupts (WV_INT_DSP, WV_INT_AI) come through
+ * set_interrupt. Dolphin runs the DSP 1000 times a second of emulated time, the audio DMA 32 bytes at
+ * a time at the DMA rate (4 kHz at 32 kHz) and the AI's counter event, all inside wv_advance: the host
+ * advances to "now" before each DSP / AI register access, so the counter and the mail it reads are
+ * current. */
+#define WV_INT_AI 0x20u
+#define WV_INT_DSP 0x40u
+
+/* Initialise the sound stream, the audio interface and the DSP (HLE), and map their registers into
+ * wv_mmio_*. Idempotent. 0 on success; -1 not initialised; -2 the sound back end is not one this
+ * build has; -3 the DSP failed (a message through fatal). */
+WV_API int wv_audio_init(void);
+
+typedef struct WvAudioStats
+{
+  uint32_t struct_size;        /* sizeof(WvAudioStats), set by the caller */
+  uint32_t ucode_crc;          /* the DSP's running uCode: its hash (AXWii 0x347112ba, ...), 0 the ROM's,
+                                * 1 INIT, 0xFFFFFFFF none */
+  uint64_t mails_to_dsp;       /* mails the CPU sent (the low half written) */
+  uint64_t mails_from_dsp;     /* mails the CPU read (a high half with bit 15 set, then the low half) */
+  uint64_t ax_command_lists;   /* mails 0xBABExxxx: AX command lists announced */
+  uint64_t dsp_interrupts;     /* rises of the DSP interface's PI cause */
+  uint64_t ai_interrupts;      /* rises of the audio interface's PI cause */
+  uint64_t audio_dma_blocks;   /* 32-byte blocks the audio DMA sent to the mixer while enabled */
+  uint32_t last_mail_to_dsp, last_mail_from_dsp;
+  const char *sound_backend;   /* the sound back end in use */
+} WvAudioStats;
+/* Fill out (up to out->struct_size). 0, or -1 when audio is not initialised. */
+WV_API int wv_audio_stats(WvAudioStats *out);
 
 /* The fork's revision ("<git describe> (<commit>)") */
 WV_API const char *wv_version(void);

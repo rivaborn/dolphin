@@ -99,6 +99,9 @@ public:
   // no fastmem; only the video-side MMIO blocks (CP, PE, VI, PI, MI) are registered. The memory is not
   // cleared. Shutdown releases only what this class allocated (the locked-L1 block).
   void InitExternal(u8* mem1, u8* mem2);
+  // wiirecomp: adds the DSP interface (0x0C005000) and the audio interface (0x0C006C00, 0x0D006C00)
+  // to InitExternal's mapping, once their devices are initialised (WiiVideo.dll's wv_audio_init)
+  void RegisterMMIOAudio();
   void Shutdown();
   bool InitFastmemArena();
   void ShutdownFastmemArena();
