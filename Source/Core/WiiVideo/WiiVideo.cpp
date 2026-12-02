@@ -18,6 +18,7 @@
 #include "WiiVideo/wiivideo_api.h"
 
 #include <algorithm>
+#include <cctype>
 #include <atomic>
 #include <cmath>
 #include <cstddef>
@@ -579,6 +580,37 @@ WV_API int wv_init(const WvConfig* cfg)
     wsi = WindowSystemInfo(WindowSystemType::Windows, nullptr, cfg->hwnd, cfg->hwnd);
   VideoBackendBase::PopulateBackendInfo(wsi);
   Trace("backend info");
+  // The adapter by name (s_cfg: zero when the host's struct ends before the field): its index in the
+  // list the back end just made, then the back end's information again for that adapter.
+  if (s_cfg.adapter_name != nullptr && s_cfg.adapter_name[0] != '\0')
+  {
+    const auto lower = [](std::string s) {
+      std::transform(s.begin(), s.end(), s.begin(),
+                     [](unsigned char ch) { return static_cast<char>(std::tolower(ch)); });
+      return s;
+    };
+    const std::string want = lower(s_cfg.adapter_name);
+    const std::vector<std::string>& list = g_backend_info.Adapters;
+    int found = -1;
+    for (size_t i = 0; i < list.size() && found < 0; i++)
+    {
+      if (lower(list[i]).find(want) != std::string::npos)
+        found = static_cast<int>(i);
+    }
+    if (found < 0)
+    {
+      Fatal(fmt::format("wv_init: no adapter of the '{}' back end matches '{}' (adapters: {})",
+                        g_video_backend->GetConfigName(), s_cfg.adapter_name,
+                        list.empty() ? std::string("none") : fmt::format("{}", fmt::join(list, "; "))));
+      ShutdownAll(system);
+      return -4;
+    }
+    Config::SetCurrent(Config::GFX_ADAPTER, found);
+    VideoBackendBase::PopulateBackendInfo(wsi);
+    INFO_LOG_FMT(VIDEO, "WiiVideo: adapter {} ({}) for '{}'", found, list[found],
+                 s_cfg.adapter_name);
+  }
+  s_cfg.adapter_name = nullptr;  // (the host's string: not kept)
   g_video_backend->PrepareWindow(wsi);
   Trace("prepare window");
   AsyncRequests::GetInstance()->SetPassthrough(true);
@@ -601,6 +633,25 @@ WV_API int wv_init(const WvConfig* cfg)
   INFO_LOG_FMT(VIDEO, "WiiVideo initialised: back end {}, {}", g_video_backend->GetConfigName(),
                wv_version());
   return 0;
+}
+
+WV_API int wv_adapters(char* names, int size, int* in_use)
+{
+  if (!s_initialized)
+    return -1;
+  const std::vector<std::string>& list = g_backend_info.Adapters;
+  if (names != nullptr && size > 0)
+  {
+    std::string all;
+    for (const std::string& name : list)
+      all += name + "\n";
+    const size_t n = std::min(all.size(), static_cast<size_t>(size - 1));
+    std::memcpy(names, all.data(), n);
+    names[n] = '\0';
+  }
+  if (in_use != nullptr)
+    *in_use = Config::Get(Config::GFX_ADAPTER);
+  return static_cast<int>(list.size());
 }
 
 WV_API void wv_bind_cpu_thread(void)

@@ -250,6 +250,15 @@ int main(int argc, char **argv)
     return 1;
   p_bind(); /* (same thread: a no-op, but it must be callable) */
   check(s_fatal_count == 0, "no alert during init", s_fatal_count, 0);
+  {
+    /* the adapter list (the window step): the Null back end has none; the call must be there */
+    typedef int (*PFN_adapters)(char *, int, int *);
+    PFN_adapters p_adapters = (PFN_adapters)(void *)GetProcAddress(h, "wv_adapters");
+    char names[256] = "x";
+    int in_use = -1;
+    int n = p_adapters ? p_adapters(names, (int)sizeof names, &in_use) : -2;
+    check(n == 0 && names[0] == '\0' && in_use == 0, "wv_adapters: none for Null, index 0", (unsigned)n, 0);
+  }
 
   /* GXInit-like FIFO set-up: a 64 KiB FIFO in MEM1 at physical 0x00200000 */
   const uint32_t base = 0x00200000, size = 0x10000, end = base + size - 4;

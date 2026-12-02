@@ -71,11 +71,21 @@ typedef struct WvConfig
   const char *audio_backend; /* Dolphin's sound back end for wv_audio_init: NULL or "": Dolphin's default
                               * (Cubeb on Windows); "Null": no sound (Dolphin's "No Audio Output"); "Cubeb",
                               * "WASAPI", "OpenAL" */
+  /* --- added with the window (a host built before it passes a smaller struct_size: `adapter` only) --- */
+  const char *adapter_name; /* NULL or "": `adapter` by index. Otherwise the first adapter of the back
+                             * end's list (wv_adapters) whose name contains this text (case ignored)
+                             * is used and `adapter` is ignored; none matching: wv_init fails (-4) */
 } WvConfig;
 
 /* Initialise. 0 on success; a negative code (and a message through cfg->fatal) on failure:
- * -1 bad arguments, -2 already initialised, -3 the video back end failed. */
+ * -1 bad arguments, -2 already initialised, -3 the video back end failed, -4 no adapter matches
+ * cfg->adapter_name. */
 WV_API int wv_init(const WvConfig *cfg);
+/* The back end's adapters (Dolphin's list, in the order GFX_ADAPTER indexes), once initialised: their
+ * names, each ending in '\n', into names (size bytes, NUL-terminated, truncated to fit; names may be
+ * NULL to count only). Returns the number of adapters and, through in_use (may be NULL), the index in
+ * use; -1 when not initialised. The Null back end lists none. */
+WV_API int wv_adapters(char *names, int size, int *in_use);
 /* Declare the calling thread as Dolphin's CPU and GPU thread (when it is not the one that called wv_init) */
 WV_API void wv_bind_cpu_thread(void);
 WV_API void wv_shutdown(void);
