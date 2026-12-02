@@ -129,6 +129,13 @@ public:
   // instructions is executed.
   // NOTE: Advance updates the PowerPC downcount and performs a PPC external exception check.
   void Advance();
+
+  // wiirecomp: for a caller that is not the PowerPC loop (WiiVideo.dll, driven by a recompiled
+  // game's runtime): run every event due up to the global tick count `ticks`, each at its own time
+  // (GetTicks() inside a callback returns the event's time), then leave the clock at `ticks`. The
+  // global timer stays "sane", so GetTicks() is the global timer and the PowerPC downcount is unused.
+  // A target earlier than the clock runs only the events already due.
+  void AdvanceTo(s64 ticks);
   void MoveEvents();
 
   // Pretend that the main CPU has executed enough cycles to reach the next event.

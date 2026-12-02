@@ -68,6 +68,9 @@ namespace fs = std::filesystem;
 
 namespace File
 {
+// wiirecomp: SetHostSysDirectory
+static std::string s_host_sys_directory;
+
 #ifdef ANDROID
 static std::string s_android_sys_directory;
 static std::string s_android_driver_directory;
@@ -777,6 +780,14 @@ static std::string CreateSysDirectoryPath()
 #endif
 #endif
 
+  // wiirecomp: a host embedding Dolphin (WiiVideo.dll) sets the Sys directory before first use
+  if (!s_host_sys_directory.empty())
+  {
+    INFO_LOG_FMT(COMMON, "CreateSysDirectoryPath: Setting to {} (set by the host)",
+                 s_host_sys_directory);
+    return s_host_sys_directory + DIR_SEP;
+  }
+
 #if defined(__APPLE__)
   const std::string sys_directory = GetBundleDirectory() + DIR_SEP SYSDATA_DIR DIR_SEP;
 #elif defined(_WIN32) || defined(LINUX_LOCAL_DEV)
@@ -796,6 +807,12 @@ const std::string& GetSysDirectory()
 {
   static const std::string sys_directory = CreateSysDirectoryPath();
   return sys_directory;
+}
+
+// wiirecomp: see FileUtil.h
+void SetHostSysDirectory(const std::string& path)
+{
+  s_host_sys_directory = path;
 }
 
 #ifdef ANDROID

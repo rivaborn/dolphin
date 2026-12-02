@@ -1,0 +1,439 @@
+// Copyright 2026 Dolphin Emulator Project
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+// WiiVideo.dll: Dolphin's video core for wiirecomp (milestone M6; coding_workflow KB
+// wii-decompile-and-port/14). A recompiled Wii game's runtime owns the CPU, MEM1/MEM2 and the rest
+// of the hardware; this library runs the part of Dolphin that turns the game's GX command stream
+// into frames: the command processor, the pixel engine, the GPU FIFO and a video back end. The
+// runtime forwards its CP/PE/PI/VI MMIO accesses and write-gather pipe writes, advances the clock
+// (the GPU runs inside CoreTiming events, single core, on the caller's thread), and receives the CP
+// and PE interrupts through a callback (the wiirecomp hook in ProcessorInterfaceManager::SetInterrupt).
+// The interface is plain C: wiivideo_api.h. Made like PpcRef (DolphinLib + the unit tests' host
+// stubs, Config/SConfig, an alert handler that never shows a box, DeclareAsCPUThread).
+
+#include "WiiVideo/wiivideo_api.h"
+
+#include <atomic>
+#include <cstdio>
+#include <cstdlib>
+#include <memory>
+#include <string>
+
+#ifdef _WIN32
+#include <Windows.h>
+#endif
+
+#include <fmt/format.h>
+
+#include "Common/CommonPaths.h"
+#include "Common/CommonTypes.h"
+#include "Common/Config/Config.h"
+#include "Common/FileUtil.h"
+#include "Common/HookableEvent.h"
+#include "Common/Logging/LogManager.h"
+#include "Common/MsgHandler.h"
+#include "Common/Version.h"
+#include "Common/WindowSystemInfo.h"
+#include "Core/Config/GraphicsSettings.h"
+#include "Core/Config/MainSettings.h"
+#include "Core/ConfigLoaders/BaseConfigLoader.h"
+#include "Core/ConfigManager.h"
+#include "Core/Core.h"
+#include "Core/CoreTiming.h"
+#include "Core/FifoPlayer/FifoDataFile.h"
+#include "Core/FifoPlayer/FifoRecorder.h"
+#include "Core/HW/GPFifo.h"
+#include "Core/HW/MMIO.h"
+#include "Core/HW/Memmap.h"
+#include "Core/HW/ProcessorInterface.h"
+#include "Core/HW/SystemTimers.h"
+#include "Core/HW/VideoInterface.h"
+#include "Core/System.h"
+#include "VideoCommon/AsyncRequests.h"
+#include "VideoCommon/Fifo.h"
+#include "VideoCommon/FrameDumper.h"
+#include "VideoCommon/VideoBackendBase.h"
+#include "VideoCommon/VideoConfig.h"
+#include "VideoCommon/VideoEvents.h"
+
+namespace
+{
+WvConfig s_cfg{};
+bool s_initialized = false;
+bool s_video_initialized = false;
+std::atomic<u64> s_present_count{0};
+Common::EventHook s_present_hook;
+std::string s_version;
+
+// WV_TRACE=1: each start-up and shutdown step on stderr (as PPCREF_TRACE in PpcRef)
+void Trace(const char* what)
+{
+  static const bool on = std::getenv("WV_TRACE") != nullptr;
+  if (on)
+  {
+    std::fprintf(stderr, "[wiivideo] %s%c", what, 10);
+    std::fflush(stderr);
+  }
+}
+
+void Fatal(const std::string& text)
+{
+  if (s_cfg.fatal)
+    s_cfg.fatal(text.c_str());
+}
+
+// Dolphin's alerts (panic, assertion) to the host, never a message box nobody can see (the process
+// would wait on it forever)
+bool AlertToHost(const char* caption, const char* text, bool yes_no, Common::MsgType)
+{
+  Fatal(fmt::format("{}: {}", caption ? caption : "", text ? text : ""));
+  return yes_no;
+}
+
+void InterruptToHost(u32 cause, bool set)
+{
+  if (s_cfg.set_interrupt)
+    s_cfg.set_interrupt(cause, set ? 1 : 0);
+}
+
+class HostLogListener final : public Common::Log::LogListener
+{
+public:
+  void Log(Common::Log::LogLevel level, const char* msg) override
+  {
+    if (s_cfg.log)
+      s_cfg.log(static_cast<int>(level), msg);
+  }
+};
+
+std::string DllDirectory()
+{
+#ifdef _WIN32
+  HMODULE module = nullptr;
+  if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
+                              GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                          reinterpret_cast<LPCWSTR>(&DllDirectory), &module))
+  {
+    return ".";
+  }
+  wchar_t path[MAX_PATH];
+  const DWORD n = GetModuleFileNameW(module, path, MAX_PATH);
+  std::wstring w(path, n);
+  const size_t slash = w.find_last_of(L"\\/");
+  if (slash != std::wstring::npos)
+    w.resize(slash);
+  const int len = WideCharToMultiByte(CP_UTF8, 0, w.c_str(), -1, nullptr, 0, nullptr, nullptr);
+  std::string out(len > 0 ? len - 1 : 0, '\0');
+  if (len > 1)
+    WideCharToMultiByte(CP_UTF8, 0, w.c_str(), -1, out.data(), len, nullptr, nullptr);
+  return out;
+#else
+  return ".";
+#endif
+}
+
+void SetUpLogging()
+{
+  using namespace Common::Log;
+  LogManager::Init();
+  LogManager* log = LogManager::GetInstance();
+  log->EnableListener(LogListener::FILE_LISTENER, false);
+  log->EnableListener(LogListener::CONSOLE_LISTENER, false);
+  log->RegisterListener(LogListener::LOG_WINDOW_LISTENER, std::make_unique<HostLogListener>());
+  log->EnableListener(LogListener::LOG_WINDOW_LISTENER, s_cfg.log != nullptr);
+  int level = s_cfg.log_level > 0 ? s_cfg.log_level : static_cast<int>(LogLevel::LWARNING);
+  if (level > static_cast<int>(LogLevel::LDEBUG))
+    level = static_cast<int>(LogLevel::LDEBUG);
+  log->SetConfigLogLevel(static_cast<LogLevel>(level));
+  for (LogType type : {LogType::VIDEO, LogType::COMMANDPROCESSOR, LogType::PIXELENGINE,
+                       LogType::PROCESSORINTERFACE, LogType::GPFIFO, LogType::VIDEOINTERFACE,
+                       LogType::MEMMAP, LogType::HOST_GPU, LogType::FRAMEDUMP, LogType::CORE,
+                       LogType::POWERPC, LogType::COMMON})
+  {
+    log->SetEnable(type, true);
+  }
+}
+
+void CreateUserDirectories()
+{
+  for (unsigned int index : {D_USER_IDX, D_CONFIG_IDX, D_CACHE_IDX, D_SHADERCACHE_IDX, D_LOGS_IDX,
+                             D_SCREENSHOTS_IDX, D_DUMP_IDX, D_DUMPFRAMES_IDX, D_DUMPTEXTURES_IDX,
+                             D_LOAD_IDX, D_HIRESTEXTURES_IDX, D_SHADERS_IDX, D_GRAPHICSMOD_IDX})
+  {
+    File::CreateFullPath(File::GetUserPath(index));
+  }
+}
+
+void ShutdownAll(Core::System& system)
+{
+  Trace("shutdown");
+  if (s_video_initialized)
+  {
+    g_video_backend->Shutdown();
+    s_video_initialized = false;
+  }
+  s_present_hook.reset();
+  system.GetProcessorInterface().SetExternalInterruptHook(nullptr);
+  if (system.GetMemory().IsInitialized())
+    system.GetMemory().Shutdown();
+  system.GetCoreTiming().Shutdown();
+  g_Config.Shutdown();
+  SConfig::Shutdown();
+  Common::Log::LogManager::Shutdown();
+  Config::Shutdown();
+  Common::RegisterMsgAlertHandler(nullptr);
+  s_initialized = false;
+  Trace("shutdown done");
+}
+}  // namespace
+
+extern "C" {
+
+WV_API int wv_init(const WvConfig* cfg)
+{
+  if (cfg == nullptr || cfg->struct_size < sizeof(WvConfig) || cfg->mem1 == nullptr ||
+      cfg->mem2 == nullptr || cfg->user_dir == nullptr || cfg->user_dir[0] == '\0')
+  {
+    if (cfg != nullptr && cfg->fatal)
+      cfg->fatal("wv_init: bad arguments (struct_size, mem1, mem2 and user_dir are required)");
+    return -1;
+  }
+  if (s_initialized)
+  {
+    if (cfg->fatal)
+      cfg->fatal("wv_init: already initialised");
+    return -2;
+  }
+  s_cfg = *cfg;
+  s_present_count = 0;
+  s_initialized = true;
+
+  Common::RegisterMsgAlertHandler(AlertToHost);
+  Trace("alert handler");
+  // This thread runs the CPU side and, single core, the GPU: state changes assert both.
+  Core::DeclareAsCPUThread();
+  Core::DeclareAsGPUThread();
+
+  // Directories: the user directory is the caller's own folder, never the user's Dolphin folder.
+  // (the Sys directory first: the executable is the runtime's, not beside Dolphin's Sys)
+  File::SetHostSysDirectory(cfg->sys_dir && cfg->sys_dir[0] ? std::string(cfg->sys_dir) :
+                                                              DllDirectory() + DIR_SEP "Sys");
+  std::string user_dir = cfg->user_dir;
+  File::CreateFullPath(user_dir + DIR_SEP);
+  File::SetUserPath(D_USER_IDX, user_dir);
+  CreateUserDirectories();
+  Trace("directories");
+
+  Config::Init();
+  // The base layer: Dolphin.ini and GFX.ini in <user_dir>/Config (absent: defaults). The video
+  // settings can be tuned there. Without a base layer Config::SetBaseOrCurrent crashes.
+  Config::AddLayer(ConfigLoaders::GenerateBaseConfigLoader());
+  Trace("config");
+  SetUpLogging();
+  Trace("logging");
+  SConfig::Init();
+  g_Config.Init();
+  Trace("sconfig");
+
+  // Single core: the GPU runs from CoreTiming events on this thread (Fifo::RunGpuOnCpu).
+  Config::SetCurrent(Config::MAIN_CPU_THREAD, false);
+  Config::SetCurrent(Config::MAIN_SYNC_GPU, false);
+  Config::SetCurrent(Config::MAIN_MMU, false);
+  // The runtime paces itself: Dolphin never sleeps to hold real time (presentation included).
+  Config::SetCurrent(Config::MAIN_EMULATION_SPEED, 0.0f);
+  Config::SetCurrent(Config::MAIN_GFX_BACKEND,
+                     std::string(cfg->backend && cfg->backend[0] ? cfg->backend : "Null"));
+  Config::SetCurrent(Config::GFX_ADAPTER, cfg->adapter);
+
+  auto& system = Core::System::GetInstance();
+  system.SetIsWii(true);
+  system.Initialize();  // (reads MAIN_CPU_THREAD and MAIN_MMU)
+  Trace("system");
+
+  // The parts of HW::Init the video side needs, in its order.
+  system.GetCoreTiming().Init();
+  Trace("coretiming");
+  system.GetSystemTimers().PreInit();  // (the Wii CPU clock, 729 MHz)
+  Trace("systemtimers");
+  system.GetVideoInterface().Init();
+  Trace("vi");
+  system.GetProcessorInterface().Init();
+  Trace("pi");
+  // (PI::Init sets the reset-switch and VI causes, as at power-on; the runtime owns those)
+  system.GetProcessorInterface().m_interrupt_cause = 0;
+  system.GetProcessorInterface().SetExternalInterruptHook(InterruptToHost);
+  system.GetMemory().InitExternal(static_cast<u8*>(cfg->mem1), static_cast<u8*>(cfg->mem2));
+  Trace("memory");
+  system.GetGPFifo().Init();
+  Trace("gpfifo");
+
+  // The video back end (it initialises the command processor, the FIFO and the pixel engine).
+  WindowSystemInfo wsi;
+  if (cfg->hwnd != nullptr)
+    wsi = WindowSystemInfo(WindowSystemType::Windows, nullptr, cfg->hwnd, cfg->hwnd);
+  VideoBackendBase::PopulateBackendInfo(wsi);
+  Trace("backend info");
+  g_video_backend->PrepareWindow(wsi);
+  Trace("prepare window");
+  AsyncRequests::GetInstance()->SetPassthrough(true);
+  if (!g_video_backend->Initialize(wsi))
+  {
+    Fatal(fmt::format("wv_init: the video back end '{}' failed to initialise",
+                      g_video_backend->GetConfigName()));
+    ShutdownAll(system);
+    return -3;
+  }
+  s_video_initialized = true;
+  Trace("video back end");
+  // (the GPU-sync event: CoreTiming then runs the GPU)
+  system.GetFifo().Prepare();
+  Trace("fifo prepare");
+
+  s_present_hook = system.GetVideoEvents().after_present_event.Register(
+      [](const PresentInfo&) { s_present_count.fetch_add(1, std::memory_order_relaxed); });
+
+  INFO_LOG_FMT(VIDEO, "WiiVideo initialised: back end {}, {}", g_video_backend->GetConfigName(),
+               wv_version());
+  return 0;
+}
+
+WV_API void wv_bind_cpu_thread(void)
+{
+  Core::DeclareAsCPUThread();
+  Core::DeclareAsGPUThread();
+}
+
+WV_API void wv_shutdown(void)
+{
+  if (!s_initialized)
+    return;
+  ShutdownAll(Core::System::GetInstance());
+}
+
+WV_API uint32_t wv_mmio_read(uint32_t phys, int size)
+{
+  if (!s_initialized)
+    return 0;
+  phys &= 0x0FFFFFFF;
+  auto& system = Core::System::GetInstance();
+  if (!MMIO::IsMMIOAddress(phys, true))
+    return 0;
+  MMIO::Mapping* mmio = system.GetMemory().GetMMIOMapping();
+  switch (size)
+  {
+  case 1:
+    return mmio->Read<u8>(system, phys);
+  case 2:
+    return mmio->Read<u16>(system, phys);
+  case 4:
+    return mmio->Read<u32>(system, phys);
+  default:
+    return 0;
+  }
+}
+
+WV_API void wv_mmio_write(uint32_t phys, uint32_t v, int size)
+{
+  if (!s_initialized)
+    return;
+  phys &= 0x0FFFFFFF;
+  if ((phys & ~0x1Fu) == GPFifo::GATHER_PIPE_PHYSICAL_ADDRESS)
+  {
+    wv_wgp_write(v, size);
+    return;
+  }
+  auto& system = Core::System::GetInstance();
+  if (!MMIO::IsMMIOAddress(phys, true))
+    return;
+  MMIO::Mapping* mmio = system.GetMemory().GetMMIOMapping();
+  switch (size)
+  {
+  case 1:
+    mmio->Write<u8>(system, phys, static_cast<u8>(v));
+    break;
+  case 2:
+    mmio->Write<u16>(system, phys, static_cast<u16>(v));
+    break;
+  case 4:
+    mmio->Write<u32>(system, phys, v);
+    break;
+  default:
+    break;
+  }
+}
+
+WV_API void wv_wgp_write(uint32_t v, int size)
+{
+  if (!s_initialized)
+    return;
+  auto& gpfifo = Core::System::GetInstance().GetGPFifo();
+  switch (size)
+  {
+  case 1:
+    gpfifo.Write8(static_cast<u8>(v));
+    break;
+  case 2:
+    gpfifo.Write16(static_cast<u16>(v));
+    break;
+  case 4:
+    gpfifo.Write32(v);
+    break;
+  default:
+    break;
+  }
+}
+
+WV_API void wv_advance(uint64_t cpu_ticks)
+{
+  if (!s_initialized)
+    return;
+  Core::System::GetInstance().GetCoreTiming().AdvanceTo(static_cast<s64>(cpu_ticks));
+}
+
+WV_API void wv_output_xfb(uint32_t addr, uint32_t width, uint32_t stride, uint32_t height,
+                          uint64_t ticks)
+{
+  if (!s_initialized || addr == 0)
+    return;
+  g_video_backend->Video_OutputXFB(addr, width, stride, height, ticks);
+}
+
+WV_API uint64_t wv_present_count(void)
+{
+  return s_present_count.load(std::memory_order_relaxed);
+}
+
+WV_API int wv_screenshot(const char* png_path)
+{
+  if (!s_initialized || png_path == nullptr || !g_frame_dumper)
+    return -1;
+  g_frame_dumper->SaveScreenshot(png_path);  // written at the next presented frame
+  return 0;
+}
+
+WV_API int wv_fifo_record(const char* dff_path, int frames)
+{
+  if (!s_initialized || dff_path == nullptr || frames <= 0)
+    return -1;
+  auto& recorder = Core::System::GetInstance().GetFifoRecorder();
+  if (recorder.IsRecording())
+    return -1;
+  std::string path = dff_path;
+  recorder.StartRecording(frames, [path, &recorder] {
+    FifoDataFile* file = recorder.GetRecordedFile();
+    if (file == nullptr || !file->Save(path))
+      Fatal(fmt::format("wv_fifo_record: failed to write {}", path));
+    else
+      INFO_LOG_FMT(VIDEO, "WiiVideo: FIFO log written to {}", path);
+  });
+  return 0;
+}
+
+WV_API const char* wv_version(void)
+{
+  if (s_version.empty())
+    s_version = fmt::format("{} ({})", Common::GetScmDescStr(), Common::GetScmRevGitStr());
+  return s_version.c_str();
+}
+
+}  // extern "C"

@@ -80,6 +80,12 @@ public:
 
   void SetInterrupt(u32 cause_mask, bool set = true);
 
+  // wiirecomp: when set, SetInterrupt also reports the video causes (CP, PE token, PE finish) to an
+  // embedding host (WiiVideo.dll), whose own interrupt controller raises them; the internal state
+  // still updates as before.
+  using ExternalInterruptHook = void (*)(u32 cause, bool set);
+  void SetExternalInterruptHook(ExternalInterruptHook hook) { m_external_interrupt_hook = hook; }
+
   // Thread-safe func which sets and clears reset button state automagically
   void ResetButton_Tap();
   void PowerButton_Tap();
@@ -108,6 +114,8 @@ private:
   CoreTiming::EventType* m_event_type_ios_notify_power_button = nullptr;
 
   u32 m_reset_code = 0;
+
+  ExternalInterruptHook m_external_interrupt_hook = nullptr;  // wiirecomp
 
   Core::System& m_system;
 };

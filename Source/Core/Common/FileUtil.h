@@ -236,6 +236,9 @@ std::string GetThemeDir(const std::string& theme_name);
 
 // Returns the path to where the sys file are
 const std::string& GetSysDirectory();
+// wiirecomp: the Sys directory of a host embedding Dolphin as a library (WiiVideo.dll), whose
+// executable is not beside Sys; must be called before the first GetSysDirectory
+void SetHostSysDirectory(const std::string& path);
 
 #ifdef ANDROID
 void SetSysDirectory(const std::string& path);

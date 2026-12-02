@@ -344,6 +344,29 @@ void CoreTimingManager::MoveEvents()
   }
 }
 
+// wiirecomp: see CoreTiming.h
+void CoreTimingManager::AdvanceTo(s64 ticks)
+{
+  CPUThreadConfigCallback::CheckForConfigChanges();
+
+  m_is_global_timer_sane = true;
+  m_last_oc_factor = m_config_oc_factor;
+  m_globals.last_OC_factor_inverted = m_config_oc_inv_factor;
+
+  MoveEvents();
+  while (!m_event_queue.empty() && m_event_queue.front().time <= ticks)
+  {
+    Event evt = std::move(m_event_queue.front());
+    std::ranges::pop_heap(m_event_queue, std::ranges::greater{});
+    m_event_queue.pop_back();
+    m_globals.global_timer = std::max(m_globals.global_timer, evt.time);
+    evt.type->callback(m_system, evt.userdata, m_globals.global_timer - evt.time);
+    // (events scheduled from other threads in the meantime join the queue at the current time)
+    MoveEvents();
+  }
+  m_globals.global_timer = std::max(m_globals.global_timer, ticks);
+}
+
 void CoreTimingManager::Advance()
 {
   CPUThreadConfigCallback::CheckForConfigChanges();

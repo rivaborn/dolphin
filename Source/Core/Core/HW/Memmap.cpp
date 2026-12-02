@@ -71,6 +71,71 @@ void MemoryManager::InitMMIO(bool is_wii)
   }
 }
 
+// wiirecomp: see Memmap.h
+void MemoryManager::InitMMIOVideoOnly()
+{
+  m_mmio_mapping = std::make_unique<MMIO::Mapping>();
+
+  m_system.GetCommandProcessor().RegisterMMIO(m_mmio_mapping.get(), 0x0C000000);
+  m_system.GetPixelEngine().RegisterMMIO(m_mmio_mapping.get(), 0x0C001000);
+  m_system.GetVideoInterface().RegisterMMIO(m_mmio_mapping.get(), 0x0C002000);
+  m_system.GetProcessorInterface().RegisterMMIO(m_mmio_mapping.get(), 0x0C003000);
+  m_system.GetMemoryInterface().RegisterMMIO(m_mmio_mapping.get(), 0x0C004000);
+}
+
+// wiirecomp: see Memmap.h
+void MemoryManager::InitExternal(u8* mem1, u8* mem2)
+{
+  m_ram_size_real = Memory::MEM1_SIZE_RETAIL;
+  m_ram_size = MathUtil::NextPowerOf2(GetRamSizeReal());
+  m_ram_mask = GetRamSize() - 1;
+  m_fakevmem_size = 0x02000000;
+  m_fakevmem_mask = GetFakeVMemSize() - 1;
+  m_l1_cache_size = 0x00040000;
+  m_l1_cache_mask = GetL1CacheSize() - 1;
+  m_exram_size_real = Memory::MEM2_SIZE_RETAIL;
+  m_exram_size = MathUtil::NextPowerOf2(GetExRamSizeReal());
+  m_exram_mask = GetExRamSize() - 1;
+
+  m_ram = mem1;
+  m_exram = mem2;
+  m_fake_vmem = nullptr;
+  m_l1_cache = new u8[GetL1CacheSize()]();
+
+  // Only the real sizes are backed by the caller's memory (24 MiB and 64 MiB): the page table
+  // covers those and nothing beyond.
+  m_physical_regions[0] = PhysicalMemoryRegion{
+      &m_ram, 0x00000000, GetRamSizeReal(), PhysicalMemoryRegion::ALWAYS, 0, true};
+  m_physical_regions[1] = PhysicalMemoryRegion{
+      &m_l1_cache, 0xE0000000, GetL1CacheSize(), PhysicalMemoryRegion::ALWAYS, 0, true};
+  m_physical_regions[2] = PhysicalMemoryRegion{
+      &m_fake_vmem, 0x7E000000, GetFakeVMemSize(), PhysicalMemoryRegion::FAKE_VMEM, 0, false};
+  m_physical_regions[3] = PhysicalMemoryRegion{
+      &m_exram, 0x10000000, GetExRamSizeReal(), PhysicalMemoryRegion::WII_ONLY, 0, true};
+
+  m_physical_page_mappings.fill(nullptr);
+  m_logical_page_mappings.fill(nullptr);
+  for (const PhysicalMemoryRegion& region : m_physical_regions)
+  {
+    if (!region.active)
+      continue;
+    for (u32 i = 0; i < region.size; i += PowerPC::BAT_PAGE_SIZE)
+    {
+      const size_t index = (i + region.physical_address) >> PowerPC::BAT_INDEX_SHIFT;
+      m_physical_page_mappings[index] = *region.out_pointer + i;
+    }
+  }
+  m_physical_page_mappings_base = reinterpret_cast<u8*>(m_physical_page_mappings.data());
+  m_logical_page_mappings_base = reinterpret_cast<u8*>(m_logical_page_mappings.data());
+
+  InitMMIOVideoOnly();
+
+  m_is_external = true;
+  INFO_LOG_FMT(MEMMAP, "Memory system initialized over external memory. MEM1 at {}, MEM2 at {}",
+               fmt::ptr(m_ram), fmt::ptr(m_exram));
+  m_is_initialized = true;
+}
+
 void MemoryManager::Init()
 {
   const auto get_mem1_size = [] {
@@ -356,6 +421,23 @@ void MemoryManager::DoState(PointerWrap& p)
 
 void MemoryManager::Shutdown()
 {
+  // wiirecomp: the caller owns MEM1 and MEM2; only the locked-L1 block is ours
+  if (m_is_external)
+  {
+    m_is_initialized = false;
+    m_is_external = false;
+    delete[] m_l1_cache;
+    m_l1_cache = nullptr;
+    m_ram = nullptr;
+    m_exram = nullptr;
+    for (PhysicalMemoryRegion& region : m_physical_regions)
+      region.active = false;
+    m_physical_page_mappings.fill(nullptr);
+    m_mmio_mapping.reset();
+    INFO_LOG_FMT(MEMMAP, "Memory system (external) shut down.");
+    return;
+  }
+
   ShutdownFastmemArena();
 
   m_is_initialized = false;

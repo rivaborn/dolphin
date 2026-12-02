@@ -94,6 +94,11 @@ public:
   // Init and Shutdown
   bool IsInitialized() const { return m_is_initialized; }
   void Init();
+  // wiirecomp: initialise over host memory the caller owns (MEM1 and MEM2 of a recompiled game), for
+  // a video-only embedding (WiiVideo.dll). The same sizes and masks as Init (Wii mode); no MemArena,
+  // no fastmem; only the video-side MMIO blocks (CP, PE, VI, PI, MI) are registered. The memory is not
+  // cleared. Shutdown releases only what this class allocated (the locked-L1 block).
+  void InitExternal(u8* mem1, u8* mem2);
   void Shutdown();
   bool InitFastmemArena();
   void ShutdownFastmemArena();
@@ -196,6 +201,9 @@ private:
 
   bool m_is_fastmem_arena_initialized = false;
 
+  // wiirecomp: true after InitExternal (m_ram and m_exram belong to the caller)
+  bool m_is_external = false;
+
   // STATE_TO_SAVE
   // Save the Init(), Shutdown() state
   bool m_is_initialized = false;
@@ -255,5 +263,7 @@ private:
   Core::System& m_system;
 
   void InitMMIO(bool is_wii);
+  // wiirecomp: the blocks the video side uses (the others need their devices initialised)
+  void InitMMIOVideoOnly();
 };
 }  // namespace Memory

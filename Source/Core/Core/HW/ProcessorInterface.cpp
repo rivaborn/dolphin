@@ -220,6 +220,11 @@ void ProcessorInterfaceManager::SetInterrupt(u32 cause_mask, bool set)
   // F|RES: i think the hw devices reset the interrupt in the PI to 0
   // if the interrupt cause is eliminated. that isn't done by software (afaik)
   UpdateException();
+
+  // wiirecomp: the video causes go to the embedding host too
+  constexpr u32 video_causes = INT_CAUSE_CP | INT_CAUSE_PE_TOKEN | INT_CAUSE_PE_FINISH;
+  if (m_external_interrupt_hook && (cause_mask & video_causes))
+    m_external_interrupt_hook(cause_mask & video_causes, set);
 }
 
 void ProcessorInterfaceManager::SetResetButton(bool set)
