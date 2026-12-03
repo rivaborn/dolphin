@@ -79,9 +79,15 @@ void ApproachPositionWithJerk(PositionalState* state, const Common::Vec3& target
 void ApproachAngleWithAccel(RotationalState* state, const Common::Vec3& target, float max_accel,
                             float time_elapsed);
 
-void EmulateShake(PositionalState* state, ControllerEmu::Shake* shake_group, float time_elapsed);
-void EmulateTilt(RotationalState* state, ControllerEmu::Tilt* tilt_group, float time_elapsed);
-void EmulateSwing(MotionState* state, ControllerEmu::Force* swing_group, float time_elapsed);
+// (re-api, WiiVideo.dll: the input override function, when given, also sets the motion groups'
+// states: Shake X/Y/Z 0..1 of the configured intensity, Tilt X/Y and Swing X/Y/Z -1..1 of the
+// configured angle or distance; a control it leaves alone keeps its mapped state)
+void EmulateShake(PositionalState* state, ControllerEmu::Shake* shake_group, float time_elapsed,
+                  const ControllerEmu::InputOverrideFunction& override_func = {});
+void EmulateTilt(RotationalState* state, ControllerEmu::Tilt* tilt_group, float time_elapsed,
+                 const ControllerEmu::InputOverrideFunction& override_func = {});
+void EmulateSwing(MotionState* state, ControllerEmu::Force* swing_group, float time_elapsed,
+                  const ControllerEmu::InputOverrideFunction& override_func = {});
 void EmulatePoint(MotionState* state, ControllerEmu::Cursor* ir_group,
                   const ControllerEmu::InputOverrideFunction& override_func, float time_elapsed);
 void EmulateIMUCursor(IMUCursorState* state, ControllerEmu::IMUCursor* imu_ir_group,

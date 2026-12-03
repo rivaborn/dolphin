@@ -241,11 +241,42 @@ std::shared_ptr<IOS::HLE::BluetoothEmuDevice> BtDevice()
 
 // Dolphin's input override functions for remote `index`: the values wv_wiimote_input set, per
 // (group, control) as Dolphin's mapping names them
+// The motion groups' override (Dynamics.cpp, re-api): Shake X Y Z 0..1, Swing X (right) Y (up)
+// Z (forward) and Tilt X (roll right) Y (forward) -1..1, from WvWiimoteInput.motion. `nc`: the
+// Nunchuk's bits (WV_MOTION_NC_*) shifted down to the remote's.
+std::optional<ControlState> MotionOverride(u32 motion, std::string_view group,
+                                           std::string_view control)
+{
+  using R = ControllerEmu::ReshapableInput;
+  const int axis = control == R::X_INPUT_OVERRIDE ? 0 :
+                   control == R::Y_INPUT_OVERRIDE ? 1 :
+                   control == R::Z_INPUT_OVERRIDE ? 2 :
+                                                    -1;
+  if (axis < 0)
+    return std::nullopt;
+  const auto on = [&](u32 bit) -> ControlState { return (motion & bit) ? 1.0 : 0.0; };
+  if (group == "Shake")
+    return on(WV_MOTION_SHAKE);
+  if (group == "Swing")
+  {
+    if (axis == 1)
+      return on(WV_MOTION_SWING_UP) - on(WV_MOTION_SWING_DOWN);
+    if (axis == 2)
+      return on(WV_MOTION_PUSH) - on(WV_MOTION_PULL);
+    return 0.0;
+  }
+  if (group == "Tilt")
+    return axis == 0 ? on(WV_MOTION_TWIST_R) - on(WV_MOTION_TWIST_L) : 0.0;
+  return std::nullopt;
+}
+
 std::optional<ControlState> WiimoteOverride(int index, std::string_view group,
                                             std::string_view control)
 {
   using W = WiimoteEmu::Wiimote;
   const WvWiimoteInput& in = s_wiimote_input[index].in;
+  if (group == "Shake" || group == "Swing" || group == "Tilt")
+    return MotionOverride(in.motion & 0xFFu, group, control);
   const auto bit = [&](u32 mask) -> ControlState { return (in.buttons & mask) ? 1.0 : 0.0; };
   if (group == W::BUTTONS_GROUP)
   {
@@ -295,6 +326,8 @@ std::optional<ControlState> NunchukOverride(int index, std::string_view group,
 {
   using N = WiimoteEmu::Nunchuk;
   const WvWiimoteInput& in = s_wiimote_input[index].in;
+  if (group == "Shake" || group == "Swing" || group == "Tilt")
+    return MotionOverride((in.motion >> 8) & 0xFFu, group, control);
   if (group == N::BUTTONS_GROUP)
   {
     if (control == N::C_BUTTON)

@@ -165,6 +165,25 @@ WV_API void wv_gpio_out(uint32_t flags);
 /* Extensions */
 #define WV_EXT_NONE 0
 #define WV_EXT_NUNCHUK 1
+/* Motion (WvWiimoteInput.motion), through Dolphin's emulated motion groups (Shake, Swing, Tilt), each
+ * held while its bit is set, as a mapped key held in Dolphin: a shake oscillates at the group's
+ * frequency (6 Hz by default), a swing moves the remote its configured distance and back when the bit
+ * clears, a tilt rolls it to the configured angle. */
+#define WV_MOTION_SHAKE 0x01u      /* the remote shaken (Shake X Y Z) */
+#define WV_MOTION_PUSH 0x02u       /* the remote thrust toward the screen (Swing Forward) */
+#define WV_MOTION_PULL 0x04u       /* the remote pulled back (Swing Backward) */
+#define WV_MOTION_TWIST_L 0x08u    /* the remote rolled left (Tilt Left) */
+#define WV_MOTION_TWIST_R 0x10u    /* the remote rolled right (Tilt Right) */
+#define WV_MOTION_SWING_UP 0x20u   /* the remote swung up (Swing Up) */
+#define WV_MOTION_SWING_DOWN 0x40u /* the remote swung down (Swing Down) */
+#define WV_MOTION_NC_SHAKE 0x100u  /* the Nunchuk shaken (its Shake X Y Z) */
+#define WV_MOTION_NC_PUSH 0x200u   /* the Nunchuk thrust forward (its Swing Forward) */
+#define WV_MOTION_NC_PULL 0x400u   /* the Nunchuk pulled back (its Swing Backward) */
+#define WV_MOTION_NC_TWIST_L 0x800u  /* the Nunchuk rolled left (its Tilt Left) */
+#define WV_MOTION_NC_TWIST_R 0x1000u /* the Nunchuk rolled right (its Tilt Right) */
+#define WV_MOTION_NC_UP 0x2000u      /* the Nunchuk swung up (its Swing Up) */
+#define WV_MOTION_NC_DOWN 0x4000u    /* the Nunchuk swung down (its Swing Down) */
+/* (each WV_MOTION_NC_* is its remote twin shifted left by 8) */
 
 typedef struct WvWiimoteInput
 {
@@ -175,6 +194,7 @@ typedef struct WvWiimoteInput
   int extension;            /* WV_EXT_*: the attachment plugged in */
   float stick_x, stick_y;   /* the Nunchuk's stick, -1 .. 1 */
   uint32_t nunchuk_buttons; /* WV_NC_* */
+  uint32_t motion;          /* WV_MOTION_* (appended: a shorter struct_size means no motion) */
 } WvWiimoteInput;
 
 /* Connect (1) or disconnect (0) remote `index` (0..3), as pressing a button on a real one; it pages

@@ -4,6 +4,7 @@
 #include "Core/HW/WiimoteEmu/Dynamics.h"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <optional>
 
@@ -20,6 +21,25 @@
 
 namespace
 {
+// (re-api) the override function's value for each of a motion group's axes X Y Z, times `scale`
+template <std::size_t N>
+void OverrideAxes(const ControllerEmu::ControlGroup& group,
+                  const ControllerEmu::InputOverrideFunction& override_func, float* axes,
+                  float scale)
+{
+  if (!override_func)
+    return;
+  static constexpr std::array<const char*, 3> names = {
+      ControllerEmu::ReshapableInput::X_INPUT_OVERRIDE,
+      ControllerEmu::ReshapableInput::Y_INPUT_OVERRIDE,
+      ControllerEmu::ReshapableInput::Z_INPUT_OVERRIDE};
+  for (std::size_t i = 0; i != N; ++i)
+  {
+    if (const auto v = override_func(group.name, names[i], axes[i]))
+      axes[i] = float(*v) * scale;
+  }
+}
+
 // Given a velocity, acceleration, and maximum jerk value,
 // calculate change in position after a stop in the shortest possible time.
 // Used to smoothly adjust acceleration and come to complete stops at precise positions.
@@ -81,9 +101,11 @@ Common::Quaternion ComplementaryFilter(const Common::Quaternion& gyroscope,
 }
 
 void EmulateShake(PositionalState* state, ControllerEmu::Shake* const shake_group,
-                  float time_elapsed)
+                  float time_elapsed, const ControllerEmu::InputOverrideFunction& override_func)
 {
-  auto target_position = shake_group->GetState() * float(shake_group->GetIntensity() / 2);
+  auto shake = shake_group->GetState();
+  OverrideAxes<3>(*shake_group, override_func, shake.data.data(), 1.f);
+  auto target_position = shake * float(shake_group->GetIntensity() / 2);
   for (std::size_t i = 0; i != target_position.data.size(); ++i)
   {
     if (state->velocity.data[i] * std::copysign(1.f, target_position.data[i]) < 0 ||
@@ -108,9 +130,19 @@ void EmulateShake(PositionalState* state, ControllerEmu::Shake* const shake_grou
   ApproachPositionWithJerk(state, target_position, jerk, time_elapsed);
 }
 
-void EmulateTilt(RotationalState* state, ControllerEmu::Tilt* const tilt_group, float time_elapsed)
+void EmulateTilt(RotationalState* state, ControllerEmu::Tilt* const tilt_group, float time_elapsed,
+                 const ControllerEmu::InputOverrideFunction& override_func)
 {
-  const auto target = tilt_group->GetState();
+  auto target = tilt_group->GetState();
+  if (override_func)
+  {
+    // (-1..1 of the configured maximum angle: the gate's radius, in units of 180 degrees)
+    std::array<float, 2> xy = {float(target.x), float(target.y)};
+    OverrideAxes<2>(*tilt_group, override_func, xy.data(),
+                    float(tilt_group->GetGateRadiusAtAngle(0)));
+    target.x = xy[0];
+    target.y = xy[1];
+  }
 
   // 180 degrees is currently the max tilt value.
   const ControlState roll = target.x * MathUtil::PI;
@@ -131,9 +163,12 @@ void EmulateTilt(RotationalState* state, ControllerEmu::Tilt* const tilt_group, 
   ApproachAngleWithAccel(state, target_angle, max_accel, time_elapsed);
 }
 
-void EmulateSwing(MotionState* state, ControllerEmu::Force* swing_group, float time_elapsed)
+void EmulateSwing(MotionState* state, ControllerEmu::Force* swing_group, float time_elapsed,
+                  const ControllerEmu::InputOverrideFunction& override_func)
 {
-  const auto input_state = swing_group->GetState();
+  auto input_state = swing_group->GetState();
+  OverrideAxes<3>(*swing_group, override_func, input_state.data.data(),
+                  float(swing_group->GetMaxDistance()));
   const float max_distance = swing_group->GetMaxDistance();
   const float max_angle = swing_group->GetTwistAngle();
 
