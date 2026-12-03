@@ -91,6 +91,11 @@ WV_API int wv_init(const WvConfig *cfg);
  * NULL to count only). Returns the number of adapters and, through in_use (may be NULL), the index in
  * use; -1 when not initialised. The Null back end lists none. */
 WV_API int wv_adapters(char *names, int size, int *in_use);
+/* The window's output, once a frame has been presented: 1 HDR (Dolphin's scRGB swapchain, RGBA16F in
+ * extended linear sRGB: GFX.ini [Enhancements] HDROutput and a surface that offers it), 0 SDR, -1 not
+ * initialised or no window (the Null back end). Whether Windows then shows it in HDR is the display's
+ * state, not this. */
+WV_API int wv_hdr_output(void);
 /* Declare the calling thread as Dolphin's CPU and GPU thread (when it is not the one that called wv_init) */
 WV_API void wv_bind_cpu_thread(void);
 WV_API void wv_shutdown(void);

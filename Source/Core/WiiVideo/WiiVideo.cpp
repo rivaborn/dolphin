@@ -80,6 +80,8 @@
 #include "InputCommon/ControllerEmu/ControlGroup/Attachments.h"
 #include "InputCommon/ControllerEmu/StickGate.h"
 #include "InputCommon/InputConfig.h"
+#include "VideoCommon/AbstractGfx.h"
+#include "VideoCommon/TextureConfig.h"
 #include "VideoCommon/AsyncRequests.h"
 #include "VideoCommon/Fifo.h"
 #include "VideoCommon/FrameDumper.h"
@@ -691,6 +693,16 @@ WV_API int wv_adapters(char* names, int size, int* in_use)
   if (in_use != nullptr)
     *in_use = Config::Get(Config::GFX_ADAPTER);
   return static_cast<int>(list.size());
+}
+
+WV_API int wv_hdr_output(void)
+{
+  if (!s_initialized || g_gfx == nullptr)
+    return -1;
+  const SurfaceInfo info = g_gfx->GetSurfaceInfo();
+  if (info.width == 0)
+    return -1;
+  return info.format == AbstractTextureFormat::RGBA16F ? 1 : 0;
 }
 
 WV_API void wv_bind_cpu_thread(void)
