@@ -245,7 +245,7 @@ std::shared_ptr<IOS::HLE::BluetoothEmuDevice> BtDevice()
 // Z (forward) and Tilt X (roll right) Y (forward) -1..1, from WvWiimoteInput.motion. `nc`: the
 // Nunchuk's bits (WV_MOTION_NC_*) shifted down to the remote's.
 std::optional<ControlState> MotionOverride(u32 motion, std::string_view group,
-                                           std::string_view control)
+                                           std::string_view control, float roll = 0.0f)
 {
   using R = ControllerEmu::ReshapableInput;
   const int axis = control == R::X_INPUT_OVERRIDE ? 0 :
@@ -266,7 +266,13 @@ std::optional<ControlState> MotionOverride(u32 motion, std::string_view group,
     return 0.0;
   }
   if (group == "Tilt")
-    return axis == 0 ? on(WV_MOTION_TWIST_R) - on(WV_MOTION_TWIST_L) : 0.0;
+  {
+    if (axis != 0)
+      return 0.0;
+    if (motion & (WV_MOTION_TWIST_L | WV_MOTION_TWIST_R))
+      return on(WV_MOTION_TWIST_R) - on(WV_MOTION_TWIST_L);
+    return std::clamp<ControlState>(roll, -1.0, 1.0);
+  }
   return std::nullopt;
 }
 
@@ -276,7 +282,7 @@ std::optional<ControlState> WiimoteOverride(int index, std::string_view group,
   using W = WiimoteEmu::Wiimote;
   const WvWiimoteInput& in = s_wiimote_input[index].in;
   if (group == "Shake" || group == "Swing" || group == "Tilt")
-    return MotionOverride(in.motion & 0xFFu, group, control);
+    return MotionOverride(in.motion & 0xFFu, group, control, in.roll);
   const auto bit = [&](u32 mask) -> ControlState { return (in.buttons & mask) ? 1.0 : 0.0; };
   if (group == W::BUTTONS_GROUP)
   {

@@ -195,6 +195,9 @@ typedef struct WvWiimoteInput
   float stick_x, stick_y;   /* the Nunchuk's stick, -1 .. 1 */
   uint32_t nunchuk_buttons; /* WV_NC_* */
   uint32_t motion;          /* WV_MOTION_* (appended: a shorter struct_size means no motion) */
+  float roll;               /* the remote's roll, -1 (left) .. 1 (right) of Tilt's configured angle, used
+                             * while neither WV_MOTION_TWIST_* bit is set: a twist of any size, for a
+                             * control that follows the angle (a dial). Appended: absent means 0 */
 } WvWiimoteInput;
 
 /* Connect (1) or disconnect (0) remote `index` (0..3), as pressing a button on a real one; it pages
