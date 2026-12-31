@@ -80,6 +80,8 @@
 #include "InputCommon/ControllerEmu/ControlGroup/Attachments.h"
 #include "InputCommon/ControllerEmu/StickGate.h"
 #include "InputCommon/InputConfig.h"
+#include "VideoBackends/Vulkan/CommandBufferManager.h"
+#include "VideoBackends/Vulkan/VulkanContext.h"
 #include "VideoCommon/AbstractGfx.h"
 #include "VideoCommon/TextureConfig.h"
 #include "VideoCommon/AsyncRequests.h"
@@ -703,6 +705,50 @@ WV_API int wv_hdr_output(void)
   if (info.width == 0)
     return -1;
   return info.format == AbstractTextureFormat::RGBA16F ? 1 : 0;
+}
+
+// The host's overlay: VKGfx::PresentBackbuffer calls g_wv_overlay_hook inside the swap chain's render pass.
+extern "C++"
+{
+namespace Vulkan
+{
+extern void (*g_wv_overlay_hook)(VkCommandBuffer cmd, VkRenderPass pass, VkFormat format, u32 width,
+                                 u32 height);
+}
+}
+static WvOverlayFn s_overlay_fn;
+static void* s_overlay_user;
+static void OverlayQueueIdle()
+{
+  if (Vulkan::g_command_buffer_mgr)
+    Vulkan::g_command_buffer_mgr->WaitForWorkerThreadIdle();
+}
+static void OverlayHook(VkCommandBuffer cmd, VkRenderPass pass, VkFormat format, u32 width, u32 height)
+{
+  const WvOverlayFn fn = s_overlay_fn;
+  if (fn == nullptr || Vulkan::g_vulkan_context == nullptr)
+    return;
+  WvOverlayInfo info = {};
+  info.struct_size = sizeof(info);
+  info.queue_family = Vulkan::g_vulkan_context->GetGraphicsQueueFamilyIndex();
+  info.instance = Vulkan::g_vulkan_context->GetVulkanInstance();
+  info.physical_device = Vulkan::g_vulkan_context->GetPhysicalDevice();
+  info.device = Vulkan::g_vulkan_context->GetDevice();
+  info.queue = Vulkan::g_vulkan_context->GetGraphicsQueue();
+  info.render_pass = (void*)pass;
+  info.command_buffer = cmd;
+  info.format = static_cast<int32_t>(format);
+  info.width = width;
+  info.height = height;
+  info.image_count = 3;
+  info.queue_idle = OverlayQueueIdle;
+  fn(&info, s_overlay_user);
+}
+WV_API void wv_set_overlay(WvOverlayFn fn, void* user)
+{
+  s_overlay_user = user;
+  s_overlay_fn = fn;
+  Vulkan::g_wv_overlay_hook = fn != nullptr ? OverlayHook : nullptr;
 }
 
 WV_API void wv_bind_cpu_thread(void)

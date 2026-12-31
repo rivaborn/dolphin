@@ -246,6 +246,27 @@ typedef struct WvAudioStats
 /* Fill out (up to out->struct_size). 0, or -1 when audio is not initialised. */
 WV_API int wv_audio_stats(WvAudioStats *out);
 
+/* The host's overlay (its in-game menu, an FPS label): fn is called on the thread that presents, once per
+ * presented frame, with the swap chain image bound in a render pass that is already begun; it records its draws
+ * into command_buffer and returns (it must not end the pass). Vulkan back end only. NULL removes it.
+ * queue_idle: call it before the host submits to the queue itself (a font upload): it waits for the back
+ * end's own submit thread. The handles are VkInstance, VkPhysicalDevice, VkDevice, VkQueue, VkRenderPass,
+ * VkCommandBuffer; format is a VkFormat (VK_FORMAT_R16G16B16A16_SFLOAT = 97 when the output is scRGB HDR). */
+typedef struct WvOverlayInfo
+{
+  uint32_t struct_size;
+  uint32_t queue_family;
+  void *instance, *physical_device, *device, *queue;
+  void *render_pass;
+  void *command_buffer;
+  int32_t format;
+  uint32_t width, height;
+  uint32_t image_count;
+  void (*queue_idle)(void);
+} WvOverlayInfo;
+typedef void (*WvOverlayFn)(const WvOverlayInfo *info, void *user);
+WV_API void wv_set_overlay(WvOverlayFn fn, void *user);
+
 /* The fork's revision ("<git describe> (<commit>)") */
 WV_API const char *wv_version(void);
 

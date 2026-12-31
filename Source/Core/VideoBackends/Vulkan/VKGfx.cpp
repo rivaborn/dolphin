@@ -306,8 +306,29 @@ bool VKGfx::BindBackbuffer(const ClearColor& clear_color)
   return true;
 }
 
+// WiiVideo.dll (wv_set_overlay): the host draws its overlay (its menu, an FPS label) into the swap chain image, in
+// the render pass, as the last thing before the present. Set by WiiVideo.cpp; null in Dolphin itself.
+void (*g_wv_overlay_hook)(VkCommandBuffer cmd, VkRenderPass pass, VkFormat format, u32 width,
+                          u32 height) = nullptr;
+
 void VKGfx::PresentBackbuffer()
 {
+  if (g_wv_overlay_hook != nullptr && m_swap_chain->IsCurrentImageValid())
+  {
+    StateTracker* const st = StateTracker::GetInstance();
+    VKFramebuffer* const fb = m_swap_chain->GetCurrentFramebuffer();
+    if (st->GetFramebuffer() != fb)
+    {
+      st->EndRenderPass();
+      st->SetFramebuffer(fb);
+    }
+    st->BeginRenderPass();
+    g_wv_overlay_hook(g_command_buffer_mgr->GetCurrentCommandBuffer(), fb->GetLoadRenderPass(),
+                      m_swap_chain->GetSurfaceFormat().format, fb->GetWidth(), fb->GetHeight());
+    // (the hook bound its own pipeline, sets and viewport)
+    st->InvalidateCachedState();
+  }
+
   // End drawing to backbuffer
   StateTracker::GetInstance()->EndRenderPass();
 
