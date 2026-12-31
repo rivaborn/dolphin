@@ -267,6 +267,18 @@ typedef struct WvOverlayInfo
 typedef void (*WvOverlayFn)(const WvOverlayInfo *info, void *user);
 WV_API void wv_set_overlay(WvOverlayFn fn, void *user);
 
+/* Shader builds, for the host's "Compiling shaders" notice: pipelines built since the start, the microseconds the
+ * drawing thread waited for the ones built in place (the stutter), and 1 while background builds are queued.
+ * 0, or -1 before wv_init. */
+typedef struct WvShaderStatus
+{
+  uint32_t struct_size;
+  uint32_t pending;
+  uint64_t built;
+  uint64_t stall_us;
+} WvShaderStatus;
+WV_API int wv_shader_status(WvShaderStatus *out);
+
 /* The fork's revision ("<git describe> (<commit>)") */
 WV_API const char *wv_version(void);
 

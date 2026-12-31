@@ -751,6 +751,25 @@ WV_API void wv_set_overlay(WvOverlayFn fn, void* user)
   Vulkan::g_wv_overlay_hook = fn != nullptr ? OverlayHook : nullptr;
 }
 
+extern "C++"
+{
+namespace VideoCommon
+{
+extern std::atomic<u64> g_wv_pipelines_built;
+extern std::atomic<u64> g_wv_pipeline_stall_us;
+bool WvShaderWorkPending();
+}  // namespace VideoCommon
+}
+WV_API int wv_shader_status(WvShaderStatus* out)
+{
+  if (!s_initialized || out == nullptr || out->struct_size < sizeof(WvShaderStatus))
+    return -1;
+  out->built = VideoCommon::g_wv_pipelines_built.load();
+  out->stall_us = VideoCommon::g_wv_pipeline_stall_us.load();
+  out->pending = VideoCommon::WvShaderWorkPending() ? 1 : 0;
+  return 0;
+}
+
 WV_API void wv_bind_cpu_thread(void)
 {
   Core::DeclareAsCPUThread();

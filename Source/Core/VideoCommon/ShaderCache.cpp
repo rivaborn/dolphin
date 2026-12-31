@@ -3,6 +3,9 @@
 
 #include "VideoCommon/ShaderCache.h"
 
+#include <atomic>
+#include <chrono>
+
 #include <fmt/format.h>
 
 #include "Common/Assert.h"
@@ -118,8 +121,35 @@ void ShaderCache::Shutdown()
   ClosePipelineUIDCache();
 }
 
+// WiiVideo.dll (wv_shader_status): pipelines built in play, the time the drawing thread waited for the ones built
+// in place, and whether background builds are queued. For the host's "Compiling shaders" notice.
+std::atomic<u64> g_wv_pipelines_built{0};
+std::atomic<u64> g_wv_pipeline_stall_us{0};
+bool WvShaderWorkPending()
+{
+  return g_shader_cache && g_shader_cache->WvAsyncPending();
+}
+bool ShaderCache::WvAsyncPending()
+{
+  return m_async_shader_compiler && m_async_shader_compiler->HasPendingWork();
+}
+namespace
+{
+struct WvStall
+{
+  std::chrono::steady_clock::time_point t0 = std::chrono::steady_clock::now();
+  ~WvStall()
+  {
+    g_wv_pipeline_stall_us += static_cast<u64>(
+        std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - t0)
+            .count());
+  }
+};
+}  // namespace
+
 const AbstractPipeline* ShaderCache::GetPipelineForUid(const GXPipelineUid& uid)
 {
+  const WvStall wv_stall;
   auto it = m_gx_pipeline_cache.find(uid);
   if (it != m_gx_pipeline_cache.end() && !it->second.second)
     return it->second.first.get();
@@ -157,6 +187,7 @@ const AbstractPipeline* ShaderCache::GetUberPipelineForUid(const GXUberPipelineU
   if (it != m_gx_uber_pipeline_cache.end() && !it->second.second)
     return it->second.first.get();
 
+  const WvStall wv_stall;
   std::unique_ptr<AbstractPipeline> pipeline;
   std::optional<AbstractPipelineConfig> pipeline_config = GetGXPipelineConfig(uid);
   if (pipeline_config)
@@ -747,6 +778,7 @@ const AbstractPipeline* ShaderCache::InsertGXPipeline(const GXPipelineUid& confi
   if (!entry.first && pipeline)
   {
     entry.first = std::move(pipeline);
+    g_wv_pipelines_built++;
 
     if (g_ActiveConfig.bShaderCache)
     {

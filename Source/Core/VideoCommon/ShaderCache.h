@@ -61,6 +61,8 @@ public:
 
   // Retrieves all pending shaders/pipelines from the async compiler.
   void RetrieveAsyncShaders();
+  // (WiiVideo.dll, wv_shader_status) background builds are queued
+  bool WvAsyncPending();
 
   // Accesses ShaderGen shader caches
   const AbstractPipeline* GetPipelineForUid(const GXPipelineUid& uid);
