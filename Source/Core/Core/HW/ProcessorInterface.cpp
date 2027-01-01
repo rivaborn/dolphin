@@ -23,6 +23,12 @@
 #include "VideoCommon/CommandProcessor.h"
 #include "VideoCommon/Fifo.h"
 
+#include <atomic>
+// WiiVideo (wiirecomp): the FIFO reset waits for the video thread (see PI_FIFO_RESET below);
+// the count of resets taken that way (defined in VideoCommon/Fifo.cpp).
+extern std::atomic<bool> g_wv_fifo_reset_sync;
+extern std::atomic<u64> g_wv_fifo_resets;
+
 namespace ProcessorInterface
 {
 constexpr u32 FLIPPER_REV_A [[maybe_unused]] = 0x046500B0;
@@ -112,8 +118,28 @@ void ProcessorInterfaceManager::RegisterMMIO(MMIO::Mapping* mmio, u32 base)
                      // NOTE: GPFifo::ResetGatherPipe() only affects
                      // CPU state, so we can call it directly
 
-                     AsyncRequests::GetInstance()->PushEvent(
-                         [] { Core::System::GetInstance().GetFifo().ResetVideoBuffer(); });
+                     // WiiVideo (wiirecomp, WII-15): with the GPU on its own thread the reset
+                     // must not overtake it. Retro's engines abort a frame (GXAbortFrame, then
+                     // GXInit) when the draw-done is 250 ms late, which is when the video thread
+                     // is stalled inside a pass of its loop: that pass then stored its old read
+                     // pointer over the one the game had just reset, and the queued
+                     // ResetVideoBuffer ran after the new stream had begun ("Unknown Opcode").
+                     // So: wait for the loop to end its pass (reads are off since ResetFifo, it
+                     // takes no more), and empty the video buffer before this write returns.
+                     // g_wv_fifo_reset_sync = false (LARECOMP_GX_THREAD_RESET_SYNC=0) is
+                     // Dolphin's way.
+                     if (g_wv_fifo_reset_sync.load(std::memory_order_relaxed))
+                     {
+                       system.GetFifo().FlushGpu();
+                       AsyncRequests::GetInstance()->PushBlockingEvent(
+                           [] { Core::System::GetInstance().GetFifo().ResetVideoBuffer(); });
+                       g_wv_fifo_resets.fetch_add(1, std::memory_order_relaxed);
+                     }
+                     else
+                     {
+                       AsyncRequests::GetInstance()->PushEvent(
+                           [] { Core::System::GetInstance().GetFifo().ResetVideoBuffer(); });
+                     }
                    }
                  }));
 

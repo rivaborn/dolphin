@@ -95,6 +95,11 @@
 #include "VideoCommon/VideoEvents.h"
 
 extern std::atomic<int> g_wv_gpu_idle_sleep_us;  // (VideoCommon/Fifo.cpp)
+extern std::atomic<bool> g_wv_fifo_reset_sync;   // (WII-15; VideoCommon/Fifo.cpp)
+extern std::atomic<u64> g_wv_fifo_resets;
+extern std::atomic<int> g_wv_test_stall_ms;
+extern std::atomic<int> g_wv_test_stall_every_s;
+extern std::atomic<u64> g_wv_test_stalls;
 
 namespace
 {
@@ -730,6 +735,24 @@ WV_API int wv_init(const WvConfig* cfg)
     if (const char* spin = std::getenv("LARECOMP_GX_THREAD_SPIN_US"); spin != nullptr && spin[0] != '\0')
       spin_us = std::atoi(spin);
     g_wv_gpu_idle_sleep_us.store(spin_us < 0 ? 0 : spin_us, std::memory_order_relaxed);
+    // The FIFO reset (GXAbortFrame) waits for this thread (WII-15); LARECOMP_GX_THREAD_RESET_SYNC=0
+    // is Dolphin's way. LARECOMP_GX_THREAD_TEST_STALL_MS=<n> (with ..._EVERY_S, default 60) stalls
+    // the loop in the middle of a pass, to make a game's frame watchdog fire on demand.
+    if (const char* v = std::getenv("LARECOMP_GX_THREAD_RESET_SYNC"); v != nullptr && v[0] == '0')
+      g_wv_fifo_reset_sync.store(false, std::memory_order_relaxed);
+    if (const char* v = std::getenv("LARECOMP_GX_THREAD_TEST_STALL_MS"); v != nullptr && v[0] != '\0')
+    {
+      g_wv_test_stall_ms.store(std::max(0, std::atoi(v)), std::memory_order_relaxed);
+      if (const char* e = std::getenv("LARECOMP_GX_THREAD_TEST_STALL_EVERY_S");
+          e != nullptr && e[0] != '\0')
+        g_wv_test_stall_every_s.store(std::max(1, std::atoi(e)), std::memory_order_relaxed);
+      NOTICE_LOG_FMT(VIDEO, "WiiVideo: TEST: the GPU thread stalls {} ms every {} s "
+                            "(LARECOMP_GX_THREAD_TEST_STALL_MS)",
+                     g_wv_test_stall_ms.load(), g_wv_test_stall_every_s.load());
+    }
+    if (!g_wv_fifo_reset_sync.load())
+      NOTICE_LOG_FMT(VIDEO, "WiiVideo: the FIFO reset does not wait for the GPU thread "
+                            "(LARECOMP_GX_THREAD_RESET_SYNC=0)");
     system.GetFifo().EmulatorState(true);  // (the loop does nothing while "paused")
     NOTICE_LOG_FMT(VIDEO, "WiiVideo: the GPU runs on its own thread (LARECOMP_GX_THREAD); it sleeps "
                           "after {} us without work", spin_us);
@@ -1218,7 +1241,8 @@ WV_API int wv_debug_state(char* out, int size)
       "cp: control {:04x} read-enable {} link {} bp-enable {} | ints enabled: bp {} overflow {} "
       "underflow {} | flags: bp {} hi {} lo {}\n"
       "cp: interrupt line {} (Dolphin's PI cause {:08x}, causes given to the host {:08x}), the GPU "
-      "loop waits for the CPU thread: {}; GPU thread: {}\n",
+      "loop waits for the CPU thread: {}; GPU thread: {}\n"
+      "cp: FIFO resets that waited for the GPU thread (GXAbortFrame) {}; test stalls {}\n",
       f.CPBase.load(r), f.CPEnd.load(r), f.CPWritePointer.load(r), f.CPReadPointer.load(r),
       f.CPReadWriteDistance.load(r), f.CPHiWatermark, f.CPLoWatermark,
       f.CPBreakpoint.load(r), cp.ControlRegisterHex(), f.bFF_GPReadEnable.load(r),
@@ -1226,7 +1250,8 @@ WV_API int wv_debug_state(char* out, int size)
       f.bFF_HiWatermarkInt.load(r), f.bFF_LoWatermarkInt.load(r), f.bFF_Breakpoint.load(r),
       f.bFF_HiWatermark.load(r), f.bFF_LoWatermark.load(r), cp.IsInterruptSet() ? 1 : 0,
       system.GetProcessorInterface().m_interrupt_cause, s_host_causes,
-      cp.IsInterruptWaiting() ? "yes" : "no", s_dual ? "its own" : "the caller's");
+      cp.IsInterruptWaiting() ? "yes" : "no", s_dual ? "its own" : "the caller's",
+      g_wv_fifo_resets.load(r), g_wv_test_stalls.load(r));
   const int n = std::min(static_cast<int>(text.size()), size - 1);
   std::memcpy(out, text.data(), n);
   out[n] = '\0';

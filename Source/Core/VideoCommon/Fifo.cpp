@@ -6,6 +6,7 @@
 #include <atomic>
 #include <chrono>
 #include <cstring>
+#include <thread>
 
 #include "Common/Assert.h"
 #include "Common/BlockingLoop.h"
@@ -38,6 +39,17 @@
 // source of work calls RunGpu (a gather-pipe burst, a CP register write, an AsyncRequests event),
 // which wakes a sleeping loop; the short spin keeps the loop awake between the bursts of one frame.
 std::atomic<int> g_wv_gpu_idle_sleep_us{0};
+// WiiVideo (wiirecomp, WII-15): a write of PI_FIFO_RESET waits for the GPU loop and empties the
+// video buffer before it returns (Core/HW/ProcessorInterface.cpp); the resets taken that way.
+std::atomic<bool> g_wv_fifo_reset_sync{true};
+std::atomic<u64> g_wv_fifo_resets{0};
+// A test switch (LARECOMP_GX_THREAD_TEST_STALL_MS, with ..._EVERY_S): the GPU loop sleeps this long
+// in the middle of a pass, with FIFO data read and its read pointer not yet stored, every so many
+// seconds: what a long pipeline build inside a draw does. Over 250 ms it makes Retro's engines
+// abort the frame, which is how the reset above is tested on demand.
+std::atomic<int> g_wv_test_stall_ms{0};
+std::atomic<int> g_wv_test_stall_every_s{60};
+std::atomic<u64> g_wv_test_stalls{0};
 
 namespace Fifo
 {
@@ -353,6 +365,22 @@ void FifoManager::RunGpuLoop()
             u8* write_ptr = m_video_buffer_write_ptr;
             m_video_buffer_read_ptr = OpcodeDecoder::RunFifo(
                 DataReader(m_video_buffer_read_ptr, write_ptr), &cyclesExecuted);
+
+            if (const int stall_ms = g_wv_test_stall_ms.load(std::memory_order_relaxed);
+                stall_ms > 0)
+            {
+              // (the test stall: see g_wv_test_stall_ms)
+              static std::chrono::steady_clock::time_point next =
+                  std::chrono::steady_clock::now() +
+                  std::chrono::seconds(g_wv_test_stall_every_s.load(std::memory_order_relaxed));
+              if (const auto now = std::chrono::steady_clock::now(); now >= next)
+              {
+                next = now +
+                       std::chrono::seconds(g_wv_test_stall_every_s.load(std::memory_order_relaxed));
+                g_wv_test_stalls.fetch_add(1, std::memory_order_relaxed);
+                std::this_thread::sleep_for(std::chrono::milliseconds(stall_ms));
+              }
+            }
 
             fifo.CPReadPointer.store(readPtr, std::memory_order_relaxed);
             fifo.CPReadWriteDistance.fetch_sub(GPFifo::GATHER_PIPE_SIZE, std::memory_order_seq_cst);
