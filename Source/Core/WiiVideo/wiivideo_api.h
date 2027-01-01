@@ -279,6 +279,11 @@ typedef struct WvShaderStatus
 } WvShaderStatus;
 WV_API int wv_shader_status(WvShaderStatus *out);
 
+/* The command processor's FIFO and interrupt state as text, for a stalled game (any thread, no lock:
+ * a snapshot): pointers, distance, watermarks, the enables, the interrupt line and whether the GPU
+ * loop waits for the CPU thread to take an interrupt. Returns the length written (0: not started). */
+WV_API int wv_debug_state(char *out, int size);
+
 /* The fork's revision ("<git describe> (<commit>)") */
 WV_API const char *wv_version(void);
 

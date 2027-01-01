@@ -25,11 +25,13 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <future>
 #include <limits>
 #include <memory>
 #include <optional>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <vector>
 
 #ifdef _WIN32
@@ -85,17 +87,25 @@
 #include "VideoCommon/AbstractGfx.h"
 #include "VideoCommon/TextureConfig.h"
 #include "VideoCommon/AsyncRequests.h"
+#include "VideoCommon/CommandProcessor.h"
 #include "VideoCommon/Fifo.h"
 #include "VideoCommon/FrameDumper.h"
 #include "VideoCommon/VideoBackendBase.h"
 #include "VideoCommon/VideoConfig.h"
 #include "VideoCommon/VideoEvents.h"
 
+extern std::atomic<int> g_wv_gpu_idle_sleep_us;  // (VideoCommon/Fifo.cpp)
+
 namespace
 {
 WvConfig s_cfg{};
 bool s_initialized = false;
 bool s_video_initialized = false;
+// The video thread (LARECOMP_GX_THREAD=1: Dolphin's dual core): the back end is initialised, runs the
+// FIFO (Fifo::RunGpuLoop) and is shut down on it; the caller's thread is the CPU thread only.
+// Without it (the default) the caller's thread is both, as before.
+bool s_dual = false;
+std::thread s_video_thread;
 std::atomic<u64> s_present_count{0};
 Common::EventHook s_present_hook;
 std::string s_version;
@@ -512,7 +522,18 @@ void ShutdownAll(Core::System& system)
   Trace("shutdown");
   if (s_video_initialized)
   {
-    g_video_backend->Shutdown();
+    if (s_dual)
+    {
+      // (as Core::EmuThread ends: the loop is told to stop, then the thread shuts the back end down)
+      system.GetFifo().ExitGpuLoop();
+      if (s_video_thread.joinable())
+        s_video_thread.join();
+      Trace("video thread joined");
+    }
+    else
+    {
+      g_video_backend->Shutdown();
+    }
     s_video_initialized = false;
   }
   s_present_hook.reset();
@@ -561,8 +582,13 @@ WV_API int wv_init(const WvConfig* cfg)
   Common::RegisterMsgAlertHandler(AlertToHost);
   Trace("alert handler");
   // This thread runs the CPU side and, single core, the GPU: state changes assert both.
+  {
+    const char* dual = std::getenv("LARECOMP_GX_THREAD");
+    s_dual = dual != nullptr && dual[0] != '\0' && dual[0] != '0';
+  }
   Core::DeclareAsCPUThread();
-  Core::DeclareAsGPUThread();
+  if (!s_dual)
+    Core::DeclareAsGPUThread();
 
   // Directories: the user directory is the caller's own folder, never the user's Dolphin folder.
   // (the Sys directory first: the executable is the runtime's, not beside Dolphin's Sys)
@@ -586,7 +612,8 @@ WV_API int wv_init(const WvConfig* cfg)
   Trace("sconfig");
 
   // Single core: the GPU runs from CoreTiming events on this thread (Fifo::RunGpuOnCpu).
-  Config::SetCurrent(Config::MAIN_CPU_THREAD, false);
+  // Dual core (LARECOMP_GX_THREAD=1): the GPU runs on the video thread (Fifo::RunGpuLoop).
+  Config::SetCurrent(Config::MAIN_CPU_THREAD, s_dual);
   Config::SetCurrent(Config::MAIN_SYNC_GPU, false);
   Config::SetCurrent(Config::MAIN_MMU, false);
   // The runtime paces itself: Dolphin never sleeps to hold real time (presentation included).
@@ -656,8 +683,34 @@ WV_API int wv_init(const WvConfig* cfg)
   s_cfg.adapter_name = nullptr;  // (the host's string: not kept)
   g_video_backend->PrepareWindow(wsi);
   Trace("prepare window");
-  AsyncRequests::GetInstance()->SetPassthrough(true);
-  if (!g_video_backend->Initialize(wsi))
+  AsyncRequests::GetInstance()->SetPassthrough(!s_dual);
+  bool video_ok = false;
+  if (s_dual)
+  {
+    // As Core::EmuThread in dual core: the thread that initialises the back end is the one that runs
+    // the GPU loop and shuts the back end down. The CPU thread's requests (XFB output, EFB access)
+    // reach it as AsyncRequests events; its interrupts reach the CPU thread as CoreTiming events.
+    std::promise<bool> ready;
+    std::future<bool> ready_future = ready.get_future();
+    s_video_thread = std::thread([&system, wsi, &ready]() mutable {
+      Common::SetCurrentThreadName("WiiVideo GPU");
+      Core::DeclareAsGPUThread();
+      const bool ok = g_video_backend->Initialize(wsi);
+      ready.set_value(ok);
+      if (!ok)
+        return;
+      system.GetFifo().RunGpuLoop();
+      g_video_backend->Shutdown();
+    });
+    video_ok = ready_future.get();
+    if (!video_ok && s_video_thread.joinable())
+      s_video_thread.join();
+  }
+  else
+  {
+    video_ok = g_video_backend->Initialize(wsi);
+  }
+  if (!video_ok)
   {
     Fatal(fmt::format("wv_init: the video back end '{}' failed to initialise",
                       g_video_backend->GetConfigName()));
@@ -669,6 +722,18 @@ WV_API int wv_init(const WvConfig* cfg)
   // (the GPU-sync event: CoreTiming then runs the GPU)
   system.GetFifo().Prepare();
   Trace("fifo prepare");
+  if (s_dual)
+  {
+    // The loop sleeps after this long without work (LARECOMP_GX_THREAD_SPIN_US; default 300;
+    // 0: Dolphin's busy loop, a whole core).
+    int spin_us = 300;
+    if (const char* spin = std::getenv("LARECOMP_GX_THREAD_SPIN_US"); spin != nullptr && spin[0] != '\0')
+      spin_us = std::atoi(spin);
+    g_wv_gpu_idle_sleep_us.store(spin_us < 0 ? 0 : spin_us, std::memory_order_relaxed);
+    system.GetFifo().EmulatorState(true);  // (the loop does nothing while "paused")
+    NOTICE_LOG_FMT(VIDEO, "WiiVideo: the GPU runs on its own thread (LARECOMP_GX_THREAD); it sleeps "
+                          "after {} us without work", spin_us);
+  }
 
   s_present_hook = system.GetVideoEvents().after_present_event.Register(
       [](const PresentInfo&) { s_present_count.fetch_add(1, std::memory_order_relaxed); });
@@ -773,7 +838,8 @@ WV_API int wv_shader_status(WvShaderStatus* out)
 WV_API void wv_bind_cpu_thread(void)
 {
   Core::DeclareAsCPUThread();
-  Core::DeclareAsGPUThread();
+  if (!s_dual)
+    Core::DeclareAsGPUThread();
 }
 
 WV_API void wv_shutdown(void)
@@ -1137,6 +1203,34 @@ WV_API int wv_audio_stats(WvAudioStats* out)
   std::memcpy(out, &st, n);
   out->struct_size = n;
   return 0;
+}
+
+WV_API int wv_debug_state(char* out, int size)
+{
+  if (!s_initialized || !s_video_initialized || out == nullptr || size <= 0)
+    return 0;
+  auto& system = Core::System::GetInstance();
+  auto& cp = system.GetCommandProcessor();
+  auto& f = cp.GetFifo();
+  const auto r = std::memory_order_relaxed;
+  const std::string text = fmt::format(
+      "cp: base {:08x} end {:08x} write {:08x} read {:08x} distance {} hi {} lo {} breakpoint {:08x}\n"
+      "cp: control {:04x} read-enable {} link {} bp-enable {} | ints enabled: bp {} overflow {} "
+      "underflow {} | flags: bp {} hi {} lo {}\n"
+      "cp: interrupt line {} (Dolphin's PI cause {:08x}, causes given to the host {:08x}), the GPU "
+      "loop waits for the CPU thread: {}; GPU thread: {}\n",
+      f.CPBase.load(r), f.CPEnd.load(r), f.CPWritePointer.load(r), f.CPReadPointer.load(r),
+      f.CPReadWriteDistance.load(r), f.CPHiWatermark, f.CPLoWatermark,
+      f.CPBreakpoint.load(r), cp.ControlRegisterHex(), f.bFF_GPReadEnable.load(r),
+      f.bFF_GPLinkEnable.load(r), f.bFF_BPEnable.load(r), f.bFF_BPInt.load(r),
+      f.bFF_HiWatermarkInt.load(r), f.bFF_LoWatermarkInt.load(r), f.bFF_Breakpoint.load(r),
+      f.bFF_HiWatermark.load(r), f.bFF_LoWatermark.load(r), cp.IsInterruptSet() ? 1 : 0,
+      system.GetProcessorInterface().m_interrupt_cause, s_host_causes,
+      cp.IsInterruptWaiting() ? "yes" : "no", s_dual ? "its own" : "the caller's");
+  const int n = std::min(static_cast<int>(text.size()), size - 1);
+  std::memcpy(out, text.data(), n);
+  out[n] = '\0';
+  return n;
 }
 
 WV_API const char* wv_version(void)

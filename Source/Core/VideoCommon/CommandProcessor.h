@@ -176,6 +176,9 @@ public:
   void UpdateInterruptsFromVideoBackend(u64 userdata);
 
   bool IsInterruptWaiting() const;
+  // (WiiVideo's wv_debug_state)
+  bool IsInterruptSet() const { return m_interrupt_set.IsSet(); }
+  u16 ControlRegisterHex() const { return m_cp_ctrl_reg.Hex; }
 
   void SetCpClearRegister();
   void SetCpControlRegister();

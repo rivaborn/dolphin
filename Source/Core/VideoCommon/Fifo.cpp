@@ -4,6 +4,7 @@
 #include "VideoCommon/Fifo.h"
 
 #include <atomic>
+#include <chrono>
 #include <cstring>
 
 #include "Common/Assert.h"
@@ -31,6 +32,12 @@
 #include "VideoCommon/VertexLoaderManager.h"
 #include "VideoCommon/VertexManagerBase.h"
 #include "VideoCommon/VideoBackendBase.h"
+
+// WiiVideo (wiirecomp): the GPU loop sleeps once it has had no work for this many microseconds
+// (0: Dolphin's way, a busy loop for as long as emulation runs, which holds a whole core). Every
+// source of work calls RunGpu (a gather-pipe burst, a CP register write, an AsyncRequests event),
+// which wakes a sleeping loop; the short spin keeps the loop awake between the bursts of one frame.
+std::atomic<int> g_wv_gpu_idle_sleep_us{0};
 
 namespace Fifo
 {
@@ -294,6 +301,9 @@ void FifoManager::RunGpuLoop()
         if (!m_emu_running_state.IsSet())
           return;
 
+        bool wv_worked = false;
+        static std::chrono::steady_clock::time_point wv_last_work = std::chrono::steady_clock::now();
+
         if (m_use_deterministic_gpu_thread)
         {
           // All the fifo/CP stuff is on the CPU.  We just need to run the opcode decoder.
@@ -325,6 +335,7 @@ void FifoManager::RunGpuLoop()
             u32 cyclesExecuted = 0;
             u32 readPtr = fifo.CPReadPointer.load(std::memory_order_relaxed);
             ReadDataFromFifo(readPtr);
+            wv_worked = true;
 
             if (readPtr == fifo.CPEnd.load(std::memory_order_relaxed))
               readPtr = fifo.CPBase.load(std::memory_order_relaxed);
@@ -383,6 +394,15 @@ void FifoManager::RunGpuLoop()
           // Make sure VertexManager finishes drawing any primitives it has stored in it's buffer.
           g_vertex_manager->Flush();
           g_framebuffer_manager->RefreshPeekCache();
+        }
+
+        if (const int idle_us = g_wv_gpu_idle_sleep_us.load(std::memory_order_relaxed); idle_us > 0)
+        {
+          const auto now = std::chrono::steady_clock::now();
+          if (wv_worked)
+            wv_last_work = now;
+          else if (now - wv_last_work >= std::chrono::microseconds(idle_us))
+            m_gpu_mainloop.AllowSleep();
         }
       },
       100);
