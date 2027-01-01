@@ -98,6 +98,7 @@ extern std::atomic<int> g_wv_gpu_idle_sleep_us;  // (VideoCommon/Fifo.cpp)
 extern std::atomic<bool> g_wv_fifo_reset_sync;   // (WII-15; VideoCommon/Fifo.cpp)
 extern std::atomic<u64> g_wv_fifo_resets;
 extern std::atomic<int> g_wv_test_stall_ms;
+extern std::atomic<bool> g_wv_xfb_trace;        // (LARECOMP_XFB_TRACE; VideoCommon/Fifo.cpp)
 extern std::atomic<int> g_wv_test_stall_every_s;
 extern std::atomic<u64> g_wv_test_stalls;
 
@@ -590,6 +591,8 @@ WV_API int wv_init(const WvConfig* cfg)
   {
     const char* dual = std::getenv("LARECOMP_GX_THREAD");
     s_dual = dual != nullptr && dual[0] != '\0' && dual[0] != '0';
+    if (const char* xt = std::getenv("LARECOMP_XFB_TRACE"); xt != nullptr && xt[0] == '1')
+      g_wv_xfb_trace.store(true, std::memory_order_relaxed);
   }
   Core::DeclareAsCPUThread();
   if (!s_dual)

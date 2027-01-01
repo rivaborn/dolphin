@@ -3,6 +3,8 @@
 
 #include "VideoCommon/BPStructs.h"
 
+#include <atomic>
+#include <cstring>
 #include <algorithm>
 #include <cstring>
 #include <string>
@@ -51,6 +53,9 @@ void BPInit()
   memset(reinterpret_cast<u8*>(&bpmem), 0, sizeof(bpmem));
   bpmem.bpMask = 0xFFFFFF;
 }
+
+// (set by WiiVideo.dll from LARECOMP_XFB_TRACE; defined in Fifo.cpp)
+extern std::atomic<bool> g_wv_xfb_trace;
 
 static void BPWritten(PixelShaderManager& pixel_shader_manager, XFStateManager& xf_state_manager,
                       GeometryShaderManager& geometry_shader_manager, const BPCmd& bp,
@@ -332,6 +337,31 @@ static void BPWritten(PixelShaderManager& pixel_shader_manager, XFStateManager& 
                     "fbStride: {} | fbHeight: {} | yScale: {}",
                     destAddr, srcRect.left, srcRect.top, srcRect.right, srcRect.bottom,
                     bpmem.copyTexSrcWH.x + 1, destStride, height, yScale);
+
+      // LARECOMP_XFB_TRACE=1 (WiiVideo.dll): an XFB copy's parameters when they are not among the
+      // last eight seen (a game swaps two buffers, so a steady picture logs nothing). WII-16.
+      if (g_wv_xfb_trace.load(std::memory_order_relaxed))
+      {
+        static u32 seen[8][12];
+        static unsigned at = 0;
+        const u32 t[12] = {destAddr, static_cast<u32>(srcRect.left), static_cast<u32>(srcRect.top),
+                           static_cast<u32>(srcRect.right), static_cast<u32>(srcRect.bottom),
+                           destStride, height, static_cast<u32>(bpmem.dispcopyyscale),
+                           static_cast<u32>(bpmem.scissorTL.hex), static_cast<u32>(bpmem.scissorBR.hex),
+                           static_cast<u32>(bpmem.scissorOffset.hex),
+                           static_cast<u32>(bpmem.triggerEFBCopy.Hex)};
+        bool known = false;
+        for (const auto& k : seen)
+          known = known || std::memcmp(k, t, sizeof(t)) == 0;
+        if (!known)
+        {
+          std::memcpy(seen[at++ & 7], t, sizeof(t));
+          NOTICE_LOG_FMT(VIDEO,
+                         "XFB copy: dest {:08x} src [{} {} {} {}] stride {} height {} yscale {} | "
+                         "scissor TL {:06x} BR {:06x} offset {:06x} | trigger {:08x}",
+                         t[0], t[1], t[2], t[3], t[4], t[5], t[6], t[7], t[8], t[9], t[10], t[11]);
+        }
+      }
 
       bool is_depth_copy = bpmem.zcontrol.pixel_format == PixelFormat::Z24;
       g_texture_cache->CopyRenderTargetToTexture(

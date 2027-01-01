@@ -48,6 +48,8 @@ std::atomic<u64> g_wv_fifo_resets{0};
 // seconds: what a long pipeline build inside a draw does. Over 250 ms it makes Retro's engines
 // abort the frame, which is how the reset above is tested on demand.
 std::atomic<int> g_wv_test_stall_ms{0};
+// LARECOMP_XFB_TRACE=1: BPStructs.cpp logs an XFB copy whose parameters are new (WII-16).
+std::atomic<bool> g_wv_xfb_trace{false};
 std::atomic<int> g_wv_test_stall_every_s{60};
 std::atomic<u64> g_wv_test_stalls{0};
 
